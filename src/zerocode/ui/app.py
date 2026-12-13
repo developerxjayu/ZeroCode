@@ -1,0 +1,594 @@
+"""The application: one screen that is the home page until a chat starts."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from pathlib import Path
+
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
+from textual.screen import Screen
+from textual.widgets import Collapsible, Markdown, Static, TextArea
+
+from .. import config
+from ..agent import Agent, Event, PermissionRequest
+from ..paths import data_dir
+from ..providers import ModelUnavailable, ProviderClient, Registry
+from ..secrets import Secrets
+from ..storage import Project, Session, StorageError, Store
+from . import menus
+from .editor import EditorScreen
+from .text import count, sanitize, shorten
+from .widgets import (Chip, Composer, Note, ToolBlock, UserMessage, changes_text, logo)
+
+log = logging.getLogger("zerocode")
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+MAX_RENDERED = 200
+
+
+class MainScreen(Screen):
+    def compose(self) -> ComposeResult:
+        yield Static(id="top-space")
+        yield Static(logo(), id="logo")
+        yield VerticalScroll(id="log")
+        with Vertical(id="home-wrap"):
+            with Vertical(id="composer-box"):
+                yield Composer(id="composer")
+                with Horizontal(id="chips"):
+                    yield Chip("", id="chip-mode", markup=False)
+                    yield Static(" · ", classes="sep")
+                    yield Chip("", id="chip-model", markup=False)
+                    yield Static(" ", classes="sep wide-only")
+                    yield Chip("", id="chip-provider", markup=False)
+                    yield Static(" · ", classes="sep")
+                    yield Chip("", id="chip-thinking", markup=False)
+        yield Static(id="bottom-space")
+        with Horizontal(id="statusbar"):
+            yield Chip("", id="status", markup=False)
+            yield Static("", id="usage", markup=False)
+            yield Chip("", id="menu-hint", markup=False)
+
+    def on_mount(self) -> None:
+        self.add_class("home")
+        self.query_one(Composer).focus()
+        self.app.call_after_refresh(self.app.refresh_composer)
+
+    def on_resize(self, event) -> None:
+        self.set_class(event.size.height < 18, "short")
+        self.set_class(event.size.width < 56, "narrow")
+        self.app.call_after_refresh(self.app.refresh_composer)
+
+
+class ZeroCodeApp(App):
+    CSS_PATH = "styles.tcss"
+    TITLE = "ZeroCode"
+    ENABLE_COMMAND_PALETTE = False
+    BINDINGS = [
+        Binding("ctrl+p", "menu", "Menu", priority=True),
+        Binding("ctrl+home", "menu_home", "Menu", priority=True),
+        Binding("ctrl+o", "model", "Model", priority=True),
+        Binding("ctrl+t", "thinking", "Thinking", priority=True),
+        Binding("ctrl+n", "new_chat", "New chat", priority=True),
+        Binding("ctrl+c", "stop_or_quit", "Stop", priority=True),
+    ]
+
+    def __init__(self, workdir: Path | None = None, client: ProviderClient | None = None,
+                 store: Store | None = None, secrets: Secrets | None = None):
+        super().__init__()
+        directory = data_dir()
+        self.store = store or Store(directory)
+        self.secrets = secrets or Secrets(directory)
+        self.registry = Registry(self.store, self.secrets, client)
+        self.agent = Agent(self.store, self.registry, self._on_event, self._approve)
+        self.settings = self.store.load_settings()
+        self.launch_dir = Path(workdir or Path.cwd()).resolve()
+        self.session: Session | None = None
+        self.project: Project | None = None
+        self.mode = self.settings.default_mode
+        self._draft_model: tuple | None = None
+        self._draft_thinking: tuple | None = None
+        self.running = False
+        self._worker = None
+        self._events: asyncio.Queue = asyncio.Queue()
+        self._stop_armed = 0.0
+        self._steps = (0, self.settings.ai.max_steps)
+        self._activity = ""
+        self._frame = 0
+        self._outcome = ""
+        self._stream = None
+        self._markdown: Markdown | None = None
+        self._thought: Static | None = None
+        self._thought_text = ""
+        self._tools: dict[str, ToolBlock] = {}
+
+    def get_default_screen(self) -> Screen:
+        return MainScreen()
+
+    def on_mount(self) -> None:
+        self.theme = "textual-dark"
+        self.run_worker(self._consume(), group="events")
+        self.set_interval(0.12, self._tick)
+        for warning in (self.store.warning, self.secrets.warning):
+            if warning:
+                self.warn(warning)
+        self.refresh_composer()
+
+    # -- helpers ----------------------------------------------------------
+    @property
+    def main(self) -> MainScreen:
+        return self.screen_stack[0]
+
+    def warn(self, message: str) -> None:
+        self.notify(sanitize(self.secrets.redact(message)), severity="warning", timeout=8, markup=False)
+
+    async def ask(self, screen):
+        """Show a popup and wait for its result (only from a worker)."""
+        return await self.push_screen_wait(screen)
+
+    def flow(self, coroutine) -> None:
+        async def guarded():
+            try:
+                await coroutine
+            except StorageError as error:
+                self.warn(str(error))
+            except Exception as error:  # a broken dialog must not end the app
+                log.exception("menu failed")
+                self.warn(f"Something went wrong: {type(error).__name__}: {error}")
+            self.refresh_composer()
+
+        self.run_worker(guarded(), group="menus", exit_on_error=False)
+
+    def update_settings(self, **changes) -> None:
+        settings = self.store.load_settings()
+        for name, value in changes.items():
+            setattr(settings, name, value)
+        self.store.save_settings(settings)
+        self.settings = settings
+
+    def default_model(self) -> tuple | None:
+        value = self.store.load_settings().default_model
+        return tuple(value) if value else None
+
+    def draft_session(self) -> Session:
+        """An unsaved session reflecting the home-screen choices."""
+        session = Session("draft", "New chat", self.project.id if self.project else None,
+                          str(self.workdir), self.mode)
+        if self._draft_model:
+            session.provider_id, session.model_id = self._draft_model
+        if self._draft_thinking:
+            session.thinking, session.level = self._draft_thinking
+        return session
+
+    @property
+    def workdir(self) -> Path:
+        if self.session:
+            return Path(self.session.workdir)
+        return Path(self.project.path) if self.project else self.launch_dir
+
+    def selected_model(self) -> tuple | None:
+        try:
+            provider, model = self.registry.resolve(self.session or self.draft_session())
+        except ModelUnavailable:
+            return None
+        return provider.id, model.id
+
+    def thinking(self) -> tuple[str, str]:
+        session = self.session or self.draft_session()
+        return (session.thinking or self.settings.thinking,
+                session.level or self.settings.thinking_level)
+
+    def set_mode(self, mode: str) -> None:
+        self.mode = mode
+        if self.session:
+            self.session.mode = mode
+            self.store.save_session(self.session)
+        if self.running:
+            self.notify(f"{mode.title()} applies from your next message.", markup=False)
+        self.refresh_composer()
+
+    def set_model(self, provider_id: str, model_id: str) -> None:
+        self.update_settings(last_model=[provider_id, model_id])
+        if self.session:
+            self.session.provider_id, self.session.model_id = provider_id, model_id
+            self.store.save_session(self.session)
+        else:
+            self._draft_model = (provider_id, model_id)
+        self.refresh_composer()
+
+    def set_thinking(self, state: str, level: str) -> None:
+        if self.session:
+            self.session.thinking, self.session.level = state, level
+            self.store.save_session(self.session)
+        else:
+            self._draft_thinking = (state, level)
+        self.update_settings(thinking=state, thinking_level=level)
+        self.refresh_composer()
+
+    def refresh_composer(self) -> None:
+        if not self.screen_stack or not isinstance(self.screen_stack[0], MainScreen):
+            return
+        main = self.main
+        if not main.query("#chip-mode"):
+            return
+        self.settings = self.store.load_settings()
+        chip = main.query_one("#chip-mode", Chip)
+        chip.update(self.mode.title())
+        chip.set_class(self.mode == "ask", "ask")
+        pair = self.selected_model()
+        provider = self.registry.get(pair[0]) if pair else None
+        model_text = pair[1] if pair else "Select model"
+        state, level = self.thinking()
+        thought = {"auto": "think:auto", "off": "think:off", "on": f"think:{level}"}[state]
+        width = max(self.size.width, 30)
+        name = provider.name if provider else ""
+        show_provider = width >= 64
+        room = width - 26 - (len(name) if show_provider else 0)
+        main.query_one("#chip-model", Chip).update(shorten(model_text, max(room, 10)))
+        main.query_one("#chip-provider", Chip).update(name if show_provider else "")
+        main.query_one("#chip-thinking", Chip).update(thought)
+        key = "ctrl+home" if self.settings.menu_key == "ctrl+home" else "ctrl+p"
+        main.query_one("#menu-hint", Chip).update(f"{key} menu")
+        self._refresh_status()
+
+    def _refresh_status(self) -> None:
+        main = self.main
+        if not main.query("#status"):
+            return
+        steps, limit = self._steps
+        progress = f"Steps: {steps} / {limit or 'Unlimited'}"
+        if self.running:
+            mark = SPINNER[self._frame % len(SPINNER)]
+            armed = time.monotonic() < self._stop_armed
+            stop = "esc again to stop" if armed else "esc esc stops"
+            status = f"{mark} {self._activity or 'Working'} · {progress} · {stop}"
+        elif self.session:
+            status = " · ".join(filter(None, [self._outcome, progress if steps else "",
+                                              self.project.name if self.project else ""])) or "Ready"
+        else:
+            where = str(self.workdir).replace(str(Path.home()), "~", 1)
+            status = f"{self.project.name} · {where}" if self.project else where
+        main.query_one("#status", Chip).update(sanitize(status))
+        usage = ""
+        meta = self.session.meta if self.session else {}
+        if meta.get("tokens_in"):
+            total = meta.get("tokens_in", 0) + meta.get("tokens_out", 0)
+            percent = 100 * meta.get("context_tokens", 0) // max(meta.get("context_budget", 1), 1)
+            mark = "~" if meta.get("estimated") else ""
+            usage = f"{mark}{count(total)} tok · ctx {percent}%"
+        main.query_one("#usage", Static).update(usage)
+
+    def _tick(self) -> None:
+        if self.running:
+            self._frame += 1
+            self._refresh_status()
+
+    # -- actions -------------------------------------------------------------
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        if action in ("menu", "menu_home", "model", "thinking", "new_chat"):
+            return self.screen is self.screen_stack[0]
+        if action == "stop_or_quit":
+            return not isinstance(self.screen, EditorScreen)  # ctrl+c copies there
+        return True
+
+    async def action_quit(self) -> None:
+        editor = next((s for s in self.screen_stack if isinstance(s, EditorScreen)), None)
+        if editor and editor.dirty:
+            if self.screen is editor:
+                editor.action_close()  # asks before discarding
+            return
+        self.exit()
+
+    def action_menu(self) -> None:
+        self.flow(menus.main_menu(self))
+
+    def action_menu_home(self) -> None:
+        # Seeing this proves the terminal delivers Ctrl+Home, so advertise it.
+        if self.settings.menu_key != "ctrl+home":
+            self.update_settings(menu_key="ctrl+home")
+        self.action_menu()
+
+    def action_model(self) -> None:
+        self.flow(menus.model_menu(self))
+
+    def action_thinking(self) -> None:
+        self.flow(menus.thinking_menu(self))
+
+    def action_new_chat(self) -> None:
+        self.new_chat(self.project)
+
+    def action_stop_or_quit(self) -> None:
+        if self.running:
+            self.stop_agent()
+        else:
+            self.notify("Press ctrl+q to quit.", markup=False)
+
+    def on_chip_pressed(self, message: Chip.Pressed) -> None:
+        if self.screen is not self.screen_stack[0]:
+            return
+        if message.chip_id == "chip-mode":
+            self.flow(menus.mode_menu(self))
+        elif message.chip_id in ("chip-model", "chip-provider"):
+            self.action_model()
+        elif message.chip_id == "chip-thinking":
+            self.action_thinking()
+        elif message.chip_id == "menu-hint":
+            self.action_menu()
+        elif message.chip_id == "status" and self.running:
+            self.stop_agent()
+
+    def on_composer_cycle_mode(self) -> None:
+        self.set_mode("ask" if self.mode == "build" else "build")
+
+    def on_composer_stop(self) -> None:
+        if not self.running:
+            return
+        if time.monotonic() < self._stop_armed:
+            self.stop_agent()
+        else:
+            self._stop_armed = time.monotonic() + 3
+            self._refresh_status()
+
+    def stop_agent(self) -> None:
+        if self._worker and self.running:
+            self._activity = "Stopping"
+            self._worker.cancel()
+
+    # -- sessions -------------------------------------------------------------
+    def may_change_session(self) -> bool:
+        if self.running:
+            self.warn("The agent is still working. Stop it first (esc esc).")
+            return False
+        return True
+
+    def new_chat(self, project: Project | None = None) -> bool:
+        if not self.may_change_session():
+            return False
+        self.session, self.project = None, project
+        self.mode = self.settings.default_mode
+        self._draft_model = self._draft_thinking = None
+        self._reset_view()
+        self.main.remove_class("chat")
+        self.main.add_class("home")
+        self.refresh_composer()
+        self.main.query_one(Composer).focus()
+        return True
+
+    def open_session(self, session: Session) -> bool:
+        if not self.may_change_session():
+            return False
+        if not Path(session.workdir).is_dir():
+            self.warn(f"The project folder is missing: {session.workdir}")
+        self.session = session
+        self.project = self.store.project(session.project_id)
+        self.mode = session.mode
+        self._draft_model = self._draft_thinking = None
+        self._reset_view()
+        self._steps = (session.meta.get("steps", 0), self.settings.ai.max_steps)
+        self._show_chat()
+        self._render_history(session)
+        self.refresh_composer()
+        if session.provider_id:
+            try:
+                self.registry.resolve(session)
+            except ModelUnavailable as error:
+                self.warn(str(error))
+        return True
+
+    def delete_session(self, session_id: str) -> None:
+        self.store.delete_session(session_id)
+        if self.session and self.session.id == session_id:
+            self.new_chat(self.project)
+
+    def project_removed(self, project_id: str) -> None:
+        if (self.project and self.project.id == project_id) or (
+                self.session and self.session.project_id == project_id):
+            self.new_chat()
+
+    def provider_removed(self, provider_id: str) -> None:
+        if self.session and self.session.provider_id == provider_id:
+            self.session = self.store.session(self.session.id)
+        if self._draft_model and self._draft_model[0] == provider_id:
+            self._draft_model = None
+        self.settings = self.store.load_settings()
+        self.refresh_composer()
+
+    def _reset_view(self) -> None:
+        self.main.query_one("#log", VerticalScroll).remove_children()
+        self._stream = self._markdown = self._thought = None
+        self._tools = {}
+        self._steps = (0, self.settings.ai.max_steps)
+        self._outcome = ""
+
+    def _show_chat(self) -> None:
+        self.main.remove_class("home")
+        self.main.add_class("chat")
+        self.main.query_one("#log", VerticalScroll).anchor()
+
+    def _render_history(self, session: Session) -> None:
+        messages = self.store.messages(session.id)
+        widgets = []
+        if len(messages) > MAX_RENDERED:
+            widgets.append(Note(f"{len(messages) - MAX_RENDERED} earlier messages are not shown."))
+        for message in messages[-MAX_RENDERED:]:
+            data = message.data
+            if message.kind == "user" and not data.get("hidden"):
+                widgets.append(UserMessage(data["content"]))
+            elif message.kind == "assistant":
+                if data.get("reasoning") and self.settings.show_reasoning:
+                    widgets.append(self._thinking_block(sanitize(data["reasoning"]))[0])
+                if data.get("content"):
+                    widgets.append(Markdown(sanitize(data["content"]), classes="assistant",
+                                            open_links=False))
+            elif message.kind == "tool":
+                block = ToolBlock(data.get("title") or data.get("name", "tool"))
+                block.finish(data.get("ok", False), data.get("title") or data.get("name", "tool"),
+                             data.get("content", ""), data.get("diff", ""))
+                widgets.append(block)
+            elif message.kind == "summary":
+                widgets.append(Note("— earlier context was compacted here —"))
+            elif message.kind == "notice":
+                text = changes_text(data.get("changes", []), data.get("status", ""), data.get("steps", 0))
+                if text:
+                    widgets.append(Note(text))
+        self.main.query_one("#log", VerticalScroll).mount_all(widgets)
+
+    # -- running the agent ------------------------------------------------------
+    def on_composer_submitted(self, message: Composer.Submitted) -> None:
+        if self.running:
+            self.warn("Still working. Press esc twice to stop first.")
+            return
+        session = self.session or self.draft_session()
+        try:
+            self.registry.resolve(session)
+        except ModelUnavailable as error:
+            self.warn(str(error))  # the typed text stays in the composer
+            self.action_model()
+            return
+        try:
+            if self.session is None:
+                draft = session
+                session = self.store.create_session(draft.workdir, draft.mode, draft.project_id)
+                session.provider_id, session.model_id = draft.provider_id, draft.model_id
+                session.thinking, session.level = draft.thinking, draft.level
+                self.store.save_session(session)
+                self.session = session
+        except StorageError as error:
+            self.warn(str(error))
+            return
+        self.main.query_one(Composer).clear()
+        self._show_chat()
+        self.running = True
+        self._outcome, self._activity = "", "Thinking"
+        self._stop_armed = 0
+        self._steps = (0, self.store.load_settings().ai.max_steps)
+        self.refresh_composer()
+        self._worker = self.run_worker(
+            self.agent.run(session, message.text), group="agent", exit_on_error=False)
+
+    async def _approve(self, request: PermissionRequest) -> str:
+        future = asyncio.get_running_loop().create_future()
+        popup = menus.approval_popup(request)
+
+        def answered(choice) -> None:
+            if not future.done():
+                future.set_result(choice or "deny")
+
+        self.bell()
+        self._activity = "Waiting for your approval"
+        await self.push_screen(popup, answered)
+        try:
+            return await future
+        except asyncio.CancelledError:
+            if popup.is_attached:
+                popup.dismiss(None)
+            raise
+        finally:
+            self._activity = "Working"
+
+    def _on_event(self, event: Event) -> None:
+        self._events.put_nowait((self.session.id if self.session else None, event))
+
+    async def _consume(self) -> None:
+        """Draw agent events in order, on the UI task."""
+        while True:
+            session_id, event = await self._events.get()
+            try:
+                if event.type == "done" or (self.session and session_id == self.session.id):
+                    await self._draw(event)
+            except Exception:
+                log.exception("could not draw %s", event.type)
+
+    async def _mount(self, widget) -> None:
+        await self.main.query_one("#log", VerticalScroll).mount(widget)
+
+    def _thinking_block(self, text: str) -> tuple[Collapsible, Static]:
+        body = Static(text, markup=False, classes="thinking-body")
+        return Collapsible(body, title="Thinking", collapsed=True, classes="thinking"), body
+
+    async def _end_message(self) -> None:
+        if self._stream is not None:
+            await self._stream.stop()
+        self._stream = self._markdown = None
+        self._thought, self._thought_text = None, ""
+
+    async def _draw(self, event: Event) -> None:
+        data, kind = event.data, event.type
+        if kind == "user_message":
+            await self._mount(UserMessage(data["text"]))
+        elif kind == "step":
+            await self._end_message()
+            self._steps = (data["step"], data["limit"])
+            self._activity = "Thinking"
+        elif kind == "text_delta":
+            if self._markdown is None:
+                self._markdown = Markdown("", classes="assistant", open_links=False)
+                await self._mount(self._markdown)
+                self._stream = Markdown.get_stream(self._markdown)
+            self._activity = "Responding"
+            await self._stream.write(sanitize(data["text"]))
+        elif kind == "reasoning_delta":
+            if not self.settings.show_reasoning:
+                return
+            if self._thought is None:
+                block, self._thought = self._thinking_block("")
+                await self._mount(block)
+            self._thought_text += sanitize(data["text"])
+            self._thought.update(self._thought_text)
+        elif kind == "stream_reset":
+            partial = self._markdown
+            thought = self._thought.parent.parent if self._thought else None
+            await self._end_message()
+            for widget in (partial, thought):
+                if widget is not None:
+                    await widget.remove()
+        elif kind == "assistant_message":
+            await self._end_message()
+        elif kind == "tool_start":
+            prefix = "↳ " if data.get("subagent") else ""
+            if not data.get("subagent"):
+                block = ToolBlock(prefix + data["title"])
+                self._tools[data["id"]] = block
+                await self._mount(block)
+            self._activity = shorten(data["title"], 30)
+        elif kind == "tool_end":
+            block = self._tools.pop(data["id"], None)
+            if block is None:
+                block = ToolBlock(data["title"])
+                await self._mount(block)
+            block.finish(data["ok"], data["title"], data["output"], data["diff"])
+        elif kind == "subagent_step":
+            self._activity = shorten(f"{data['agent']}: {data['title']}", 30)
+        elif kind == "retry":
+            await self._mount(Note(f"Retry {data['attempt']}/{data['limit']} in {data['delay']:g}s: "
+                                   f"{data['text']}", "warn"))
+            self._activity = "Retrying"
+        elif kind == "compaction":
+            if data["state"] == "start":
+                self._activity = "Compacting context"
+            else:
+                await self._mount(Note(f"Compacted {data['messages']} earlier messages to save context."))
+        elif kind == "notice":
+            await self._mount(Note(data["text"], "warn"))
+        elif kind == "error":
+            await self._end_message()
+            await self._mount(Note(data["text"], "error"))
+        elif kind == "log":
+            log.error("agent error", exc_info=data["error"])
+        elif kind == "usage":
+            self._refresh_status()
+        elif kind == "done":
+            await self._end_message()
+            for block in self._tools.values():
+                block.finish(False, block.label, "Interrupted.", "")
+            self._tools = {}
+            text = changes_text(data["changes"], data["status"], data["steps"])
+            if text:
+                await self._mount(Note(text))
+            self.running = False
+            self._outcome = {"done": "✓ Finished", "error": "✗ Failed", "cancelled": "■ Stopped",
+                             "max_steps": "■ Step limit"}[data["status"]]
+            self.refresh_composer()
