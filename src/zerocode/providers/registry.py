@@ -1,0 +1,162 @@
+"""Configured providers, their models, and which model a session uses."""
+
+from __future__ import annotations
+
+from ..secrets import Secrets
+from ..storage import Session, Store, new_id
+from .base import PRESETS, THINKING_STYLES, ModelInfo, Provider, ProviderError, validate_base_url
+from .client import ProviderClient
+
+
+class ModelUnavailable(Exception):
+    pass
+
+
+class Registry:
+    def __init__(self, store: Store, secrets: Secrets, client: ProviderClient | None = None):
+        self.store = store
+        self.secrets = secrets
+        self.client = client or ProviderClient()
+
+    def providers(self) -> list[Provider]:
+        """The four built-ins (configured or not) followed by custom providers."""
+        rows = {row["id"]: row for row in self.store.provider_rows()}
+        result = []
+        for provider_id, (name, url) in PRESETS.items():
+            row = rows.pop(provider_id, None)
+            provider = Provider.from_dict(row) if row else Provider(provider_id, name, provider_id, url)
+            provider.configured = bool(row) and bool(self.secrets.get(provider_id))
+            result.append(provider)
+        for row in rows.values():
+            provider = Provider.from_dict(row)
+            provider.configured = True
+            result.append(provider)
+        return result
+
+    def get(self, provider_id: str | None) -> Provider | None:
+        return next((p for p in self.providers() if p.id == provider_id), None)
+
+    def save(self, provider: Provider) -> None:
+        self.store.save_provider_row(provider.to_dict())
+
+    def configure(self, provider: Provider, key: str | None, base_url: str) -> Provider:
+        """Store endpoint and credentials. ``key=None`` keeps the existing key."""
+        url = validate_base_url(base_url)
+        stored = self.get(provider.id)
+        if (self.secrets.get(provider.id) and stored and url != stored.base_url
+                and not (key or "").strip()):
+            raise ProviderError(
+                "invalid", "Enter the key again when changing the address, so it isn't sent elsewhere by mistake.")
+        provider.base_url = url
+        if key is not None and key.strip():
+            self.secrets.set(provider.id, key)
+        if provider.kind != "custom" and not self.secrets.get(provider.id):
+            raise ProviderError("invalid", "An API key is required.")
+        self.save(provider)
+        provider.configured = True
+        return provider
+
+    def add_custom(self, name: str, key: str, base_url: str, thinking_style: str = "none") -> Provider:
+        name = " ".join(name.split())
+        if not name or len(name) > 40:
+            raise ProviderError("invalid", "Enter a provider name of up to 40 characters.")
+        if any(p.name.lower() == name.lower() for p in self.providers()):
+            raise ProviderError("invalid", f"A provider named “{name}” already exists.")
+        if thinking_style not in THINKING_STYLES:
+            raise ProviderError("invalid", f"Thinking style must be one of: {', '.join(THINKING_STYLES)}")
+        provider = Provider(f"custom-{new_id()}", name, "custom", validate_base_url(base_url),
+                            thinking_style=thinking_style)
+        return self.configure(provider, key, provider.base_url)
+
+    async def refresh_models(self, provider: Provider, timeout: float = 30) -> list[ModelInfo]:
+        """Fetch the model list, keeping manual entries and enabled choices."""
+        models = await self.client.list_models(provider, self.secrets.get(provider.id), timeout)
+        if not models:
+            raise ProviderError("invalid", "The provider returned no models. You can add a model ID by hand.")
+        current = self.get(provider.id) or provider
+        found = {m.id for m in models}
+        models += [m for m in current.models if m.id in current.enabled and m.id not in found]
+        current.models = models
+        self.save(current)
+        provider.models = models
+        return models
+
+    def add_manual_model(self, provider_id: str, model_id: str) -> None:
+        provider = self.get(provider_id)
+        model_id = model_id.strip()
+        if not provider or not model_id or any(c.isspace() for c in model_id):
+            raise ProviderError("invalid", "Enter a model ID without spaces.")
+        if not provider.model(model_id):
+            provider.models.append(ModelInfo(model_id))
+        if model_id not in provider.enabled:
+            provider.enabled.append(model_id)
+        self.save(provider)
+        self._adopt(provider_id, model_id)
+
+    def set_enabled(self, provider_id: str, model_id: str, enabled: bool) -> None:
+        provider = self.get(provider_id)
+        if not provider:
+            return
+        chosen = set(provider.enabled)
+        chosen.add(model_id) if enabled else chosen.discard(model_id)
+        provider.enabled = [m.id for m in provider.models if m.id in chosen]
+        self.save(provider)
+        if enabled:
+            self._adopt(provider_id, model_id)
+        else:
+            self._forget_selection(provider_id, model_id)
+
+    def _adopt(self, provider_id: str, model_id: str) -> None:
+        """The first model enabled becomes the current one, so chat works at once."""
+        settings = self.store.load_settings()
+        if not self._usable(settings.default_model) and not self._usable(settings.last_model):
+            settings.last_model = [provider_id, model_id]
+            self.store.save_settings(settings)
+
+    def delete(self, provider_id: str) -> None:
+        self.store.delete_provider_row(provider_id)
+        self.secrets.delete(provider_id)
+        self._forget_selection(provider_id)
+
+    def _forget_selection(self, provider_id: str, model_id: str | None = None) -> None:
+        """Never leave a default pointing at a removed provider or disabled model."""
+        settings = self.store.load_settings()
+        for name in ("default_model", "last_model"):
+            value = getattr(settings, name)
+            if value and value[0] == provider_id and model_id in (None, value[1]):
+                setattr(settings, name, None)
+        self.store.save_settings(settings)
+
+    def enabled_models(self) -> list[tuple[Provider, list[ModelInfo]]]:
+        groups = []
+        for provider in self.providers():
+            models = [m for m in provider.models if m.id in provider.enabled]
+            if provider.configured and models:
+                groups.append((provider, models))
+        return groups
+
+    def _usable(self, pair) -> tuple[Provider, ModelInfo] | None:
+        if not pair or not pair[0]:
+            return None
+        provider = self.get(pair[0])
+        if not provider or not provider.configured or pair[1] not in provider.enabled:
+            return None
+        model = provider.model(pair[1])
+        return (provider, model) if model else None
+
+    def resolve(self, session: Session | None) -> tuple[Provider, ModelInfo]:
+        """Session override, then global default, then the last model used."""
+        if session and session.provider_id:
+            found = self._usable((session.provider_id, session.model_id))
+            if found:
+                return found
+            raise ModelUnavailable(
+                f"The model “{session.model_id}” chosen for this chat is no longer available. Pick another.")
+        settings = self.store.load_settings()
+        found = self._usable(settings.default_model) or self._usable(settings.last_model)
+        if found:
+            return found
+        if self.enabled_models():
+            raise ModelUnavailable("Select a model to continue.")
+        raise ModelUnavailable(
+            "No model is set up yet. Open the menu → Settings → API Providers, add a key and enable a model.")
