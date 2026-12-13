@@ -12,7 +12,7 @@ No plugins, no MCP, no desktop app. Pure Python.
 pkg install git
 git clone https://github.com/developerxjayu/ZeroCode.git
 cd ZeroCode
-./install.sh
+bash install.sh
 zerocode                    # or: zerocode ~/Projects/my-app
 ```
 

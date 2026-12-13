@@ -6,7 +6,7 @@ pkg install -y python git tmux >/dev/null
 cp -r /src "$HOME/zerocode"
 cd "$HOME/zerocode"
 python --version
-./install.sh
+bash install.sh
 zerocode --doctor
 pip install -q 'pytest>=8' 'pytest-asyncio>=0.24'
 python -m pytest -q
