@@ -1,0 +1,508 @@
+"""The loop: ask the model, run the tools it requests, feed results back, repeat."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from ..config import AIConfig, Settings
+from ..paths import data_dir
+from ..providers import Completion, ModelInfo, ModelUnavailable, Provider, ProviderError, Registry
+from ..providers.adapters import build_messages, build_payload, rejected_parameter
+from ..providers.client import with_retries
+from ..storage import Session, Store, StorageError
+from ..tools import ToolContext, ToolError, ToolResult, tools_for
+from ..unicode import clean, scrub
+from . import context, prompts
+from .permissions import Approver, PermissionRequest, Permissions
+
+MAX_CONTINUATIONS = 3
+LOOP_THRESHOLD = 3
+SUBAGENT_STEPS = 25
+
+
+@dataclass
+class Event:
+    type: str
+    data: dict = field(default_factory=dict)
+
+
+@dataclass
+class _Run:
+    session: Session
+    settings: Settings
+    provider: Provider
+    model: ModelInfo
+    ctx: ToolContext
+    permissions: Permissions
+    requests: asyncio.Semaphore
+    subagents: asyncio.Semaphore
+    thinking: str
+    level: str
+    step: int = 0
+    spawned: int = 0
+    partial: str = ""
+    reasoning: str = ""
+    ratio: float = 1.0  # actual / estimated prompt tokens
+    changes: dict = field(default_factory=dict)
+    recent: list = field(default_factory=list)  # signatures of recent tool calls
+    noticed: set = field(default_factory=set)
+
+    @property
+    def ai(self) -> AIConfig:
+        return self.settings.ai
+
+
+class Agent:
+    def __init__(self, store: Store, registry: Registry, emit: Callable[[Event], None],
+                 approve: Approver | None = None, sleep=asyncio.sleep):
+        self.store = store
+        self.registry = registry
+        self.emit = emit
+        self.approve = approve
+        self.sleep = sleep
+        self.grants: dict[str, set] = {}
+
+    def _event(self, kind: str, **data) -> None:
+        self.emit(Event(kind, data))
+
+    def _notice(self, run: _Run, text: str, once: bool = True) -> None:
+        if once and text in run.noticed:
+            return
+        run.noticed.add(text)
+        self._event("notice", text=self.registry.secrets.redact(text))
+
+    # -- configuration -----------------------------------------------------
+    def context_budget(self, ai: AIConfig, model: ModelInfo) -> int:
+        window = model.context_length
+        if ai.context_budget:
+            return min(ai.context_budget, window) if window else ai.context_budget
+        return window or context.DEFAULT_WINDOW
+
+    def effective_config(self, session: Session) -> list[tuple[str, str]]:
+        """What would actually be sent, for troubleshooting."""
+        settings = self.store.load_settings()
+        ai = settings.ai
+        try:
+            provider, model = self.registry.resolve(session)
+        except ModelUnavailable as error:
+            return [("Model", str(error))]
+        payload, notices = build_payload(
+            provider, model, [], [{}], ai,
+            session.thinking or settings.thinking, session.level or settings.thinking_level)
+        sent = {k: v for k, v in payload.items() if k not in ("messages", "tools", "model")}
+        rows = [
+            ("Provider", f"{provider.name} ({provider.base_url})"),
+            ("Model", model.id),
+            ("Model context window", str(model.context_length or f"unknown (assuming {context.DEFAULT_WINDOW})")),
+            ("Effective context budget", str(self.context_budget(ai, model))),
+            ("Compaction", f"at {ai.compaction_threshold}%" if ai.auto_compaction else "off"),
+            ("Maximum agent steps", str(ai.max_steps or "Unlimited")),
+            ("Request parameters", json.dumps(sent)),
+        ]
+        return rows + [("Note", note) for note in notices]
+
+    # -- main loop ----------------------------------------------------------
+    async def run(self, session: Session, text: str) -> str:
+        """Carry out one user request. Returns done, max_steps, error or cancelled."""
+        settings = self.store.load_settings()
+        try:
+            provider, model = self.registry.resolve(session)
+        except ModelUnavailable as error:
+            self._event("error", text=str(error))
+            self._event("done", status="error", changes=[], steps=0)
+            return "error"
+        root = Path(session.workdir)
+        if not root.is_dir():
+            self._event("error", text=f"The project folder no longer exists: {root}")
+            self._event("done", status="error", changes=[], steps=0)
+            return "error"
+        run = _Run(
+            session=session, settings=settings, provider=provider, model=model,
+            ctx=ToolContext(root, data_dir(), settings.ai),
+            permissions=Permissions(settings.permissions, self.approve,
+                                    self.grants.setdefault(session.id, set())),
+            requests=asyncio.Semaphore(settings.ai.request_concurrency),
+            subagents=asyncio.Semaphore(settings.ai.max_parallel_subagents),
+            thinking=session.thinking or settings.thinking,
+            level=session.level or settings.thinking_level,
+        )
+        run.ctx.delegate = lambda agent, task: self._subagent(run, agent, task)
+
+        status = "error"
+        try:
+            if session.title == "New chat":
+                session.title = " ".join(text.split())[:60] or "New chat"
+            session.meta["steps"] = 0
+            self.store.save_session(session)
+            self.store.add_message(session.id, "user", {"role": "user", "content": text})
+            self._event("user_message", text=text)
+            settings.last_model = [provider.id, model.id]
+            self.store.save_settings(settings)
+            status = await self._loop(run)
+        except asyncio.CancelledError:
+            status = "cancelled"
+            self._save_partial(run)
+            raise
+        except ProviderError as error:
+            self._save_partial(run)
+            self._event("error", text=self.registry.secrets.redact(error.message))
+        except StorageError as error:
+            self._event("error", text=str(error))
+        except Exception as error:  # the app must survive any bug in a run
+            self._event("error", text=self.registry.secrets.redact(
+                f"Unexpected error: {type(error).__name__}: {error}"))
+            self._event("log", error=error)
+        finally:
+            self._finish(run, status)
+        return status
+
+    def _finish(self, run: _Run, status: str) -> None:
+        changes = list(run.changes.values())
+        try:
+            run.session.meta["steps"] = run.step
+            run.session.meta["status"] = status
+            self.store.save_session(run.session)
+            if changes or status in ("cancelled", "max_steps"):
+                self.store.add_message(run.session.id, "notice", {"status": status, "changes": changes,
+                                                                  "steps": run.step})
+        except StorageError as error:
+            self._event("error", text=str(error))
+        self._event("done", status=status, changes=changes, steps=run.step)
+
+    def _save_partial(self, run: _Run) -> None:
+        if not run.partial or run.ai.interrupt_behavior == "discard":
+            run.partial = ""
+            return
+        content = run.partial + "\n\n*(interrupted)*"
+        run.partial = ""
+        try:
+            self.store.add_message(run.session.id, "assistant", {"role": "assistant", "content": content})
+        except StorageError:
+            pass
+
+    async def _loop(self, run: _Run) -> str:
+        tools = tools_for(run.session.mode)
+        continuations = 0
+        limit = run.ai.max_steps
+        while True:
+            if limit and run.step >= limit:
+                return "max_steps"
+            run.step += 1
+            last = bool(limit) and limit > 1 and run.step == limit
+            self._event("step", step=run.step, limit=limit)
+
+            completion = await self._next_completion(run, tools, last)
+            calls = completion.tool_calls
+            data = {"role": "assistant", "content": completion.content,
+                    "reasoning": completion.reasoning,
+                    "source": {"provider": run.provider.id, "model": run.model.id}}
+            if calls:
+                data["tool_calls"] = [c.to_dict() for c in calls]
+            if completion.reasoning_details:
+                data["reasoning_details"] = completion.reasoning_details
+            self.store.add_message(run.session.id, "assistant", data)
+            run.partial = ""
+            self._event("assistant_message", content=completion.content, reasoning=completion.reasoning)
+
+            if calls:
+                await self._run_tools(run, tools, calls, refuse=last)
+                if last:
+                    return "max_steps"
+                continue
+            if completion.finish_reason == "length":
+                if run.ai.auto_continue and continuations < MAX_CONTINUATIONS:
+                    continuations += 1
+                    self._notice(run, "Reply reached the output limit; continuing.", once=False)
+                    self.store.add_message(run.session.id, "user", {
+                        "role": "user", "hidden": True,
+                        "content": "Your reply was cut off. Continue exactly where you stopped."})
+                    continue
+                self._notice(run, "The reply was cut off by the output limit.")
+            elif completion.finish_reason == "content_filter":
+                self._notice(run, "The provider's content filter stopped this reply.")
+            return "max_steps" if last else "done"
+
+    # -- model calls --------------------------------------------------------
+    async def _next_completion(self, run: _Run, tools: dict, last: bool) -> Completion:
+        project = self.store.project(run.session.project_id)
+        system = prompts.system_prompt(run.session.mode, run.ctx.root, run.ctx.data_dir,
+                                       project.description if project else "")
+        if last:
+            system += ("\n\nYou have reached the step limit. Do not call tools. Summarise what was done, "
+                       "what was verified, and what remains.")
+        schemas = [tool.schema() for tool in tools.values()]
+        overhead = context.estimate_tokens(system) + context.estimate_tokens(schemas)
+        budget = self.context_budget(run.ai, run.model)
+        reserve = run.ai.max_output_tokens or min(run.model.max_output or 8192, 16384)
+        room = budget - min(reserve, budget // 2)
+        trigger = min(room, budget * run.ai.compaction_threshold // 100)
+
+        summary, chat = context.active_messages(self.store.messages(run.session.id))
+        history = context.build_history(summary, chat)
+        estimate = overhead + context.estimate_tokens(history)
+        if run.ai.auto_compaction and estimate * run.ratio >= trigger:
+            history = await self._compact(run, budget)
+            estimate = overhead + context.estimate_tokens(history)
+        if estimate * run.ratio > room:
+            history = context.shrink_old_outputs(history)
+            estimate = overhead + context.estimate_tokens(history)
+        if estimate * run.ratio > room:
+            history = context.cap_outputs(history, int(max(room / run.ratio - overhead, 0) * 0.6))
+            estimate = overhead + context.estimate_tokens(history)
+
+        overflowed = False
+        while True:
+            messages = [{"role": "system", "content": system}]
+            messages += build_messages(run.provider, run.model, history)
+            payload, notices = build_payload(run.provider, run.model, messages, schemas,
+                                             run.ai, run.thinking, run.level)
+            if last:
+                payload["tool_choice"] = "none"
+            for note in notices:
+                self._notice(run, note)
+            try:
+                completion = await self._call(run, payload, self._on_delta(run))
+            except ProviderError as error:
+                if error.kind != "context_overflow" or overflowed or not run.ai.auto_compaction:
+                    raise
+                overflowed = True
+                self._notice(run, "The context was too large; compacting and trying again.", once=False)
+                self._event("stream_reset")
+                run.partial = run.reasoning = ""
+                history = context.shrink_old_outputs(await self._compact(run, budget // 2), keep=1)
+                estimate = overhead + context.estimate_tokens(history)
+                continue
+            self._record_usage(run, completion, estimate, budget)
+            return completion
+
+    def _on_delta(self, run: _Run):
+        def on_delta(kind: str, text: str) -> None:
+            if kind == "text":
+                run.partial += text
+                self._event("text_delta", text=text)
+            else:
+                run.reasoning += text
+                self._event("reasoning_delta", text=text)
+        return on_delta
+
+    async def _call(self, run: _Run, payload: dict, on_delta=None) -> Completion:
+        """One model request with retries and removal of rejected optional parameters."""
+        client = self.registry.client
+        key = self.registry.secrets.get(run.provider.id)
+
+        async def attempt():
+            async with run.requests:
+                return await client.chat(run.provider, key, payload, run.ai.request_timeout, on_delta)
+
+        def on_retry(number: int, delay: float, error: ProviderError):
+            if on_delta:
+                run.partial = run.reasoning = ""
+                self._event("stream_reset")
+            self._event("retry", attempt=number, limit=run.ai.retry_limit, delay=delay,
+                        text=self.registry.secrets.redact(error.message))
+
+        while True:
+            try:
+                return await with_retries(attempt, run.ai.retry_limit, run.ai.retry_backoff,
+                                          on_retry, self.sleep)
+            except ProviderError as error:
+                name = rejected_parameter(payload, error.message) if error.kind == "bad_request" else None
+                if not name:
+                    raise
+                del payload[name]
+                self._notice(run, f"The provider rejected “{name}”; retrying without it.")
+
+    def _record_usage(self, run: _Run, completion: Completion, estimate: int, budget: int) -> None:
+        usage = completion.usage or {}
+        prompt = usage.get("prompt_tokens") or int(estimate * run.ratio)
+        output = usage.get("completion_tokens") or context.estimate_tokens(
+            completion.content + completion.reasoning)
+        if usage.get("prompt_tokens"):
+            run.ratio = min(max(usage["prompt_tokens"] / max(estimate, 1), 0.5), 2.0)
+        meta = run.session.meta
+        meta["tokens_in"] = meta.get("tokens_in", 0) + prompt
+        meta["tokens_out"] = meta.get("tokens_out", 0) + output
+        meta["context_tokens"] = prompt
+        meta["context_budget"] = budget
+        meta["estimated"] = not usage.get("prompt_tokens")
+        self.store.save_session(run.session)
+        self._event("usage", **{k: meta[k] for k in
+                                ("tokens_in", "tokens_out", "context_tokens", "context_budget", "estimated")})
+
+    async def _compact(self, run: _Run, budget: int) -> list[dict]:
+        summary, chat = context.active_messages(self.store.messages(run.session.id))
+        cut = context.split_point(chat, budget // 4)
+        if not cut:
+            return context.build_history(summary, chat)
+        old, keep = chat[:cut], chat[cut:]
+        self._event("compaction", state="start")
+        request = [{"role": "system", "content": prompts.SUMMARISE},
+                   {"role": "user", "content": context.transcript(summary, old, budget * 2)}]
+        payload, _ = build_payload(run.provider, run.model, request, [], run.ai)
+        try:
+            new_summary = (await self._call(run, payload)).content.strip()
+        except ProviderError as error:
+            self._notice(run, f"Could not summarise with the model ({error.kind}); kept an outline.")
+            new_summary = ""
+        new_summary = new_summary or context.mechanical_summary(summary, old)
+        # Keep the current request verbatim if it falls inside the summarised part.
+        if not any(m.kind == "user" for m in keep):
+            asked = [m for m in old if m.kind == "user" and not m.data.get("hidden")]
+            if asked:
+                new_summary += f"\n\nCurrent request, verbatim:\n{asked[-1].data['content'][:4000]}"
+        self.store.add_message(run.session.id, "summary", {"content": new_summary, "covers": old[-1].seq})
+        self._event("compaction", state="done", messages=len(old))
+        return context.build_history(new_summary, keep)
+
+    # -- tools --------------------------------------------------------------
+    async def _run_tools(self, run: _Run, tools: dict, calls: list, refuse: bool) -> None:
+        answered: set = set()
+
+        async def one(call):
+            if refuse:
+                result = ToolResult(False, "Not executed: the step limit was reached.", call.name)
+            else:
+                result = await self._execute(run, tools, call)
+            self._store_result(run, call, result)
+            answered.add(call.id)
+
+        try:
+            index = 0
+            while index < len(calls):
+                end = index + 1
+                if calls[index].name == "delegate":  # independent and read-only: run together
+                    while end < len(calls) and calls[end].name == "delegate":
+                        end += 1
+                await asyncio.gather(*(one(call) for call in calls[index:end]))
+                index = end
+        except asyncio.CancelledError:
+            for call in calls:
+                if call.id not in answered:
+                    self._store_result(run, call, ToolResult(
+                        False, "Interrupted by the user. It may have partly run.", call.name))
+            raise
+
+    async def _execute(self, run: _Run, tools: dict, call, subagent: bool = False) -> ToolResult:
+        tool = tools.get(call.name)
+        if tool is None:
+            why = "is not available in Ask mode" if run.session.mode == "ask" else "does not exist"
+            return ToolResult(False, f"Tool “{call.name}” {why}.", call.name)
+        try:
+            args = json.loads(call.arguments or "{}")
+        except ValueError as error:
+            return ToolResult(False, f"Arguments were not valid JSON ({error}). If the reply was cut off, "
+                                     "send the call again in smaller pieces.", call.name)
+        title = call.name
+        try:
+            args = tool.validate(args)
+            title = tool.summary(args)
+            self._event("tool_start", id=call.id, name=call.name, title=title, subagent=subagent)
+            signature = (call.name, json.dumps(args, sort_keys=True))
+            if not subagent:
+                run.recent = (run.recent + [signature])[-LOOP_THRESHOLD:]
+                if run.recent.count(signature) >= LOOP_THRESHOLD:
+                    allowed, _ = await run.permissions.ask(PermissionRequest(
+                        title, [("Possible loop", f"The same call was made {LOOP_THRESHOLD} times in a row")],
+                        can_remember=False), [])
+                    if not allowed:
+                        return ToolResult(False, "Stopped: this identical call keeps repeating. "
+                                                 "Try a different approach.", title)
+                    run.recent.clear()
+            needs = tool.needs(args, run.ctx)
+            preview = ""
+            if any(run.permissions.policy.get(c) == "ask" for c, _ in needs):
+                try:
+                    preview = tool.preview(args, run.ctx)
+                except ToolError:
+                    # For outside files the error ("matches 2 places") reveals content,
+                    # so it may only be reported once access has been approved.
+                    if not any(c == "external" for c, _ in needs):
+                        raise
+            allowed, reason = await run.permissions.authorize(
+                title, needs, self.registry.secrets.redact(preview))
+            if not allowed:
+                return ToolResult(False, f"Permission denied: {reason}", title)
+            return await tool.run(args, run.ctx)
+        except ToolError as error:
+            return ToolResult(False, str(error), title)
+        except OSError as error:
+            return ToolResult(False, f"{error.strerror or error}", title)
+        except Exception as error:
+            self._event("log", error=error)
+            return ToolResult(False, f"The tool failed: {type(error).__name__}: {error}", title)
+
+    def _store_result(self, run: _Run, call, result: ToolResult) -> None:
+        def redact(text: str) -> str:
+            return clean(self.registry.secrets.redact(text))
+
+        output = context.truncate(redact(result.output), run.ai.max_tool_output, run.ai.truncation)
+        diff = redact(result.diff)[:60_000]
+        title = redact(result.title or call.name)
+        for change in scrub(result.changes):
+            previous = run.changes.get(change["path"])
+            if previous:
+                change = dict(change, added=previous["added"] + change["added"],
+                              removed=previous["removed"] + change["removed"])
+                if previous["action"] == "created" and change["action"] == "modified":
+                    change["action"] = "created"
+            run.changes[change["path"]] = change
+        self.store.add_message(run.session.id, "tool", {
+            "role": "tool", "tool_call_id": call.id, "name": call.name, "ok": result.ok,
+            "content": output if result.ok else f"[error] {output}", "title": title, "diff": diff})
+        self._event("tool_end", id=call.id, name=call.name, title=title, ok=result.ok,
+                    output=output, diff=diff)
+
+    # -- subagents ------------------------------------------------------------
+    async def _subagent(self, run: _Run, kind: str, task: str) -> ToolResult:
+        if run.spawned >= run.ai.max_subagents:
+            raise ToolError(f"The subagent limit for this task ({run.ai.max_subagents}) was reached.")
+        run.spawned += 1
+        title = f"{kind}: {task[:60]}"
+        async with run.subagents:
+            tools = tools_for("build", subagent=True)
+            schemas = [tool.schema() for tool in tools.values()]
+            history: list[dict] = [{"role": "user", "content": task}]
+            system = prompts.system_prompt("ask", run.ctx.root, run.ctx.data_dir, subagent=kind)
+            steps = min(SUBAGENT_STEPS, run.ai.max_steps or SUBAGENT_STEPS)
+            budget = self.context_budget(run.ai, run.model)
+            for step in range(1, steps + 1):
+                final = step == steps and steps > 1
+                if context.estimate_tokens(history) > budget // 2:
+                    history = context.shrink_old_outputs(history)
+                messages = [{"role": "system", "content": system}]
+                messages += build_messages(run.provider, run.model, history)
+                payload, _ = build_payload(run.provider, run.model, messages, schemas,
+                                           run.ai, run.thinking, run.level)
+                if final:
+                    payload["tool_choice"] = "none"
+                try:
+                    completion = await self._call(run, payload)
+                except ProviderError as error:
+                    return ToolResult(False, f"The subagent failed: {error.message}", title)
+                usage = completion.usage or {}
+                meta = run.session.meta
+                meta["tokens_in"] = meta.get("tokens_in", 0) + (
+                    usage.get("prompt_tokens") or context.estimate_tokens(messages))
+                meta["tokens_out"] = meta.get("tokens_out", 0) + (
+                    usage.get("completion_tokens") or context.estimate_tokens(completion.content))
+                if not completion.tool_calls or final:
+                    return ToolResult(bool(completion.content),
+                                      completion.content or "The subagent gave no answer.", title)
+                assistant = {"role": "assistant", "content": completion.content,
+                             "reasoning": completion.reasoning,
+                             "reasoning_details": completion.reasoning_details,
+                             "tool_calls": [c.to_dict() for c in completion.tool_calls],
+                             "source": {"provider": run.provider.id, "model": run.model.id}}
+                history.append(assistant)
+                for call in completion.tool_calls:
+                    result = await self._execute(run, tools, call, subagent=True)
+                    self._event("subagent_step", agent=kind, title=result.title, ok=result.ok)
+                    output = context.truncate(self.registry.secrets.redact(result.output),
+                                              run.ai.max_tool_output, run.ai.truncation)
+                    history.append({"role": "tool", "tool_call_id": call.id,
+                                    "content": output if result.ok else f"[error] {output}"})
+        return ToolResult(False, "The subagent ran out of steps.", title)
