@@ -26,11 +26,12 @@ jobs:
   # ARM64 runner. It is a container, not a phone: no touch or soft keyboard.
   termux-arm64:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Install and test inside Termux
         run: |
           # The container's unprivileged user needs to read and write the checkout.
           sudo chmod -R a+rwX "$GITHUB_WORKSPACE"
-          docker run --rm -v "$GITHUB_WORKSPACE:/src" termux/termux-docker:aarch64 \
+          timeout 900 docker run --init --rm -v "$GITHUB_WORKSPACE:/src" termux/termux-docker:aarch64 \
             bash /src/scripts/termux-ci.sh

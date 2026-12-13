@@ -1,17 +1,24 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # Runs inside termux/termux-docker (see .github/workflows/test.yml).
 set -eu
+export PYTHONUNBUFFERED=1
+step() { echo "== $(date +%T) $*"; }
+step "update packages"
 yes | pkg update -y >/dev/null
+step "install python, git, tmux"
 pkg install -y python git tmux >/dev/null
 cp -r /src "$HOME/zerocode"
 cd "$HOME/zerocode"
 python --version
-bash install.sh
+step "install ZeroCode"
+bash install.sh </dev/null
 zerocode --doctor
-pip install -q 'pytest>=8' 'pytest-asyncio>=0.24'
-python -m pytest -q
+step "install test tools"
+pip install -q 'pytest>=8' 'pytest-asyncio>=0.24' pytest-timeout
+step "run tests"
+timeout 600 python -m pytest -v --timeout=90 </dev/null
 
-echo "== start the installed app in a real terminal and open the menu =="
+step "start the installed app in a real terminal and open the menu"
 tmux new-session -d -s zc -x 80 -y 30 "zerocode $HOME; sleep 30"
 sleep 8
 tmux capture-pane -p -t zc | tee screen.txt
