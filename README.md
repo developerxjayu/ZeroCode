@@ -36,7 +36,8 @@ Until this branch is merged, clone with `-b feature/zerocode-agent`.
 | Tab | Switch Build / Ask |
 | Ctrl+P, or Ctrl+Home | Menu |
 | Ctrl+O | Choose model |
-| Ctrl+T | Thinking on/off and level |
+| Ctrl+T | Thinking level |
+| Ctrl+E | Show or hide the latest agent steps |
 | Ctrl+N | New chat |
 | Esc | Back. While the agent runs, press twice to stop it |
 | Ctrl+Q | Quit |
@@ -47,11 +48,41 @@ Everything under the input box is also tappable.
 tap. Use the KEYBOARD button in the Termux side drawer, or turn off
 *Settings → General → Touch / mouse support* (or run `zerocode --no-mouse`).
 
+## Thinking levels
+
+Choosing a model fetches its details and offers the thinking levels it supports
+(for example minimal, low, medium, high, extra high, max), plus **Default** and, where the
+model allows it, **Off**. OpenRouter reports this itself. For Gemini, Groq and NVIDIA it
+comes from the public [models.dev](https://models.dev) catalogue (a plain download, cached
+for a day; nothing of yours is sent). Without either, rules based on the model name are used.
+
+## Agent steps
+
+The work between two pieces of answer text is folded into one line, such as
+`+ 2 commands, 1 edit, 2 thoughts`. Tap it (or press Ctrl+E for the latest) to see
+everything. Failures are counted on the line even while it is closed.
+
+## Web search and fetch
+
+- `web_search` uses **DuckDuckGo** (no key) or **Tavily**. Add a Tavily key and choose the
+  service under *Settings → Web Search*. *Auto* uses Tavily when a key is saved.
+- `web_fetch` reads a page or a local server as text.
+
+DuckDuckGo works out of the box through a small built-in client. To use the
+[`ddgs`](https://pypi.org/project/ddgs/) search library on Termux, run
+`bash install.sh --with-ddgs`: part of it is written in Rust and has to be compiled on the
+phone. On ordinary Linux the installer includes it.
+
+## Help
+
+Open the menu and choose **Help** for keys, tools, commands and current permissions.
+
 ## Modes and tools
 
-- **Build** can `read`, `write`, `edit`, `patch`, `shell`, `glob`, `grep`, `list` and `delegate`.
-- **Ask** is read-only: `read`, `glob`, `grep`, `list`, `delegate`. Enforced by the app.
-- `delegate` starts read-only *explore* or *plan* subagents.
+- **Build** can `read`, `write`, `edit`, `patch`, `shell`, `glob`, `grep`, `list`, `delegate`,
+  `web_search` and `web_fetch`.
+- **Ask** is read-only: everything except `write`, `edit`, `patch` and `shell`. Enforced by the app.
+- `delegate` starts read-only *explore* or *plan* subagents (no web access).
 - `AGENTS.md` in your project (and `~/.zerocode/AGENTS.md`) is added to the instructions.
 
 ## Permissions
@@ -60,6 +91,12 @@ tap. Use the KEYBOARD button in the Termux side drawer, or turn off
 inside the project are allowed; shell commands, deletions, access outside the project and
 destructive commands ask first. Destructive commands can never be approved for a whole
 session.
+
+Web search is allowed by default. Fetching a page asks first, because the address the model
+chooses is sent to that site; fetching `localhost` or a local network address has its own
+setting. A public name or redirect that leads to a private address is refused. Web text is
+given to the model marked as untrusted, but a page can still try to steer it, so read what
+you approve.
 
 **The shell is not a sandbox.** ZeroCode inspects commands to decide what to ask about,
 but a command can hide its intent (a script it runs can do anything your Termux user

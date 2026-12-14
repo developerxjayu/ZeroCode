@@ -28,4 +28,15 @@ sleep 3
 tmux capture-pane -p -t zc | tee menu.txt
 grep -q "Projects" menu.txt
 tmux kill-server
+
+# Optional, so a failure here is reported but does not fail the run.
+step "build the optional DuckDuckGo library"
+if timeout 900 bash install.sh --with-ddgs </dev/null >ddgs.log 2>&1 &&
+        python -c 'from zerocode.tools import web; raise SystemExit(web.library() is None)'; then
+    echo "DDGS_ON_TERMUX=works"
+else
+    echo "DDGS_ON_TERMUX=failed"
+    tail -n 30 ddgs.log
+fi
+step "done"
 echo "Termux checks passed."
