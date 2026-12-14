@@ -50,6 +50,19 @@ async def main():
         except Exception as error:
             check(name, False, f"{type(error).__name__}: {error}")
 
+    # Shows why a search was refused, if it was.
+    search = web.library()
+    if search:
+        try:
+            print("library alone:", len(search(timeout=15).text("python", max_results=3,
+                                                                backend="duckduckgo")), "results")
+        except Exception as error:
+            print(f"library alone: {type(error).__name__}: {error}")
+    status, text = await web._post(ctx, web.DUCKDUCKGO_URL, {"User-Agent": web.USER_AGENT},
+                                   data={"q": "python", "b": "", "l": "us-en"})
+    print(f"page: status={status} parsed={len(web.parse_duckduckgo(text))} "
+          f"result__a={text.count('result__a')} challenge={'anomaly-modal' in text}")
+
     page = await web.WebFetchTool().run({"url": "https://example.com/"}, ctx)
     check("web_fetch", page.ok and "Example Domain" in page.output)
     return 1 if failures else 0

@@ -1,6 +1,7 @@
 """Thinking levels, web tools, collapsed steps and Help."""
 
 import asyncio
+import gzip
 import json
 
 import httpx
@@ -121,6 +122,21 @@ DDG = """<div class="result"><h2><a class="result__a"
  <div class="result"><h2><a class="result__a" href="https://duckduckgo.com/y.js?ad=1">Advert</a></h2></div>"""
 
 
+class Body(httpx.AsyncByteStream):
+    def __init__(self, data: bytes):
+        self.data = data
+
+    async def __aiter__(self):
+        yield self.data
+
+
+def answer(status=200, data=b"", **headers):
+    """A response that streams, as real ones do."""
+    data = data.encode() if isinstance(data, str) else data
+    return httpx.Response(status, stream=Body(data),
+                          headers={k.replace("_", "-"): v for k, v in headers.items()})
+
+
 def context(tmp_path, handler, **kwargs):
     return ToolContext(tmp_path, tmp_path / "data", AIConfig(), transport=httpx.MockTransport(handler),
                        redact=lambda text: text.replace("sk-secret", "[redacted]"), **kwargs)
@@ -142,9 +158,9 @@ async def test_search_backends(tmp_path):
     def handler(request):
         seen.append(request)
         if request.url.host == "api.tavily.com":
-            return httpx.Response(200, json={"results": [
-                {"title": "Tav", "url": "https://t.test", "content": "body"}]})
-        return httpx.Response(200, text=DDG)
+            return answer(data=json.dumps({"results": [
+                {"title": "Tav", "url": "https://t.test", "content": "body"}]}))
+        return answer(data=DDG)
 
     tool = WebSearchTool()
     plain = await tool.run({"query": "what is sk-secret"}, context(tmp_path, handler))
@@ -164,9 +180,9 @@ async def test_search_backends(tmp_path):
 async def test_search_errors_are_reported(tmp_path):
     tool = WebSearchTool()
     with pytest.raises(ToolError, match="rejected"):
-        await tool.run({"query": "q"}, context(tmp_path, lambda r: httpx.Response(401), tavily_key="k"))
+        await tool.run({"query": "q"}, context(tmp_path, lambda r: answer(401), tavily_key="k"))
     with pytest.raises(ToolError, match="bot check"):
-        await tool.run({"query": "q"}, context(tmp_path, lambda r: httpx.Response(202, text="anomaly")))
+        await tool.run({"query": "q"}, context(tmp_path, lambda r: answer(202, "challenge")))
 
 
 async def test_fetch_checks_every_address(tmp_path, monkeypatch):
@@ -179,12 +195,12 @@ async def test_fetch_checks_every_address(tmp_path, monkeypatch):
     def handler(request):
         visited.append(str(request.url))
         if request.url.path == "/hop":
-            return httpx.Response(302, headers={"location": "http://127.0.0.1:9/secret"})
+            return answer(302, location="http://127.0.0.1:9/secret")
         if request.url.path == "/file":
-            return httpx.Response(200, content=b"\x00\x01", headers={"content-type": "image/png"})
+            return answer(data=b"\x00\x01", content_type="image/png")
         if request.url.path == "/long":
-            return httpx.Response(200, text="x" * 50_000, headers={"content-type": "text/plain"})
-        return httpx.Response(200, text="<p>hello</p>", headers={"content-type": "text/html"})
+            return answer(data="x" * 50_000, content_type="text/plain")
+        return answer(data="<p>hello</p>", content_type="text/html")
 
     tool, ctx = WebFetchTool(), context(tmp_path, handler)
     assert "hello" in (await tool.run({"url": "https://site.test/a"}, ctx)).output
@@ -194,12 +210,14 @@ async def test_fetch_checks_every_address(tmp_path, monkeypatch):
     assert (await tool.run({"url": "http://localhost:8000/"}, ctx)).ok
 
     for url, message in (("http://internal.test/", "private network"),
-                         ("https://site.test/hop", "redirected to a local"),
                          ("https://site.test/file", "not a text page")):
         before = len(visited)
         with pytest.raises(ToolError, match=message):
             await tool.run({"url": url}, ctx)
         assert not any("127.0.0.1:9" in u for u in visited[before:])
+    moved = await tool.run({"url": "https://site.test/hop"}, ctx)
+    assert not moved.ok and "not followed" in moved.output
+    assert not any("127.0.0.1:9" in u for u in visited)
     for url in ("file:///etc/passwd", "https://user:pw@site.test/"):
         with pytest.raises(ToolError):
             tool.needs({"url": url}, ctx)
@@ -355,3 +373,103 @@ async def test_fetching_popup_can_be_cancelled(project):
         await pilot.press("escape")
         await until(pilot, lambda: app.screen is app.screen_stack[0], "popup to close")
         assert app.selected_model()[1] == "test-model"
+
+
+async def test_fetch_follows_redirects_only_within_the_site(tmp_path, monkeypatch):
+    async def resolve(host):
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(web, "addresses", resolve)
+    visited = []
+
+    def handler(request):
+        visited.append(str(request.url))
+        target = {"/a": "https://www.site.test/b", "/c": "https://other.test/?d=1",
+                  "/down": "http://site.test/plain"}.get(request.url.path)
+        return answer(301, location=target) if target else answer(data="there", content_type="text/plain")
+
+    ctx = context(tmp_path, handler)
+    assert "there" in (await WebFetchTool().run({"url": "http://site.test/a"}, ctx)).output
+    for path, scheme in (("/c", "http"), ("/down", "https")):
+        before = len(visited)
+        result = await WebFetchTool().run({"url": f"{scheme}://site.test{path}"}, ctx)
+        assert not result.ok and len(visited) == before + 1
+    local = await WebFetchTool().run({"url": "http://localhost:8000/c"}, ctx)
+    assert not local.ok and visited[-1] == "http://localhost:8000/c"
+
+
+async def test_rebinding_name_never_reaches_a_private_server(tmp_path, monkeypatch):
+    for name in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NO_PROXY", "example.org")
+    hits = []
+
+    async def serve(reader, writer):
+        hits.append(await reader.readline())
+        writer.write(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 2\r\n\r\nhi")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    answers = iter([["93.184.216.34"]])  # public for the check, private for the connection
+
+    async def resolve(host):
+        return next(answers, ["127.0.0.1"])
+
+    ctx = ToolContext(tmp_path, tmp_path / "data", AIConfig())
+    async with server:
+        assert "hi" in (await WebFetchTool().run({"url": f"http://127.0.0.1:{port}/"}, ctx)).output
+        hits.clear()
+        monkeypatch.setattr(web, "addresses", resolve)
+        with pytest.raises(ToolError, match="private network"):
+            await WebFetchTool().run({"url": f"http://rebind.test:{port}/x"}, ctx)
+    assert not hits
+
+
+async def test_hostile_pages_stay_small(tmp_path, monkeypatch):
+    async def resolve(host):
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(web, "addresses", resolve)
+    bomb = gzip.compress(b"a" * 50_000_000)
+    links = "<a href=a>x</a>" * 100_000
+    pages = {
+        "/bomb": lambda: answer(data=bomb, content_type="text/plain", content_encoding="gzip"),
+        "/twice": lambda: answer(data=gzip.compress(bomb), content_encoding="gzip, gzip"),
+        "/links": lambda: answer(data=links, content_type="text/html"),
+        "/slow": lambda: answer(data="-" * 100, content_type="text/plain; charset=punycode"),
+        "/none": lambda: answer(304),
+    }
+    ctx = context(tmp_path, lambda request: pages[request.url.path]())
+    tool = WebFetchTool()
+    big = await tool.run({"url": "https://s.test/bomb"}, ctx)
+    assert "larger than 2 MB" in big.output and len(big.output) <= ctx.ai.max_tool_output
+    with pytest.raises(ToolError, match="compression"):
+        await tool.run({"url": "https://s.test/twice"}, ctx)
+    assert len(web.html_to_text(links, "https://s.test/" + "p" * 3900)) <= web.MAX_TEXT + 5000
+    assert "-" * 100 in (await tool.run({"url": "https://s.test/slow"}, ctx)).output
+    assert not (await tool.run({"url": "https://s.test/none"}, ctx)).ok
+    with pytest.raises(ToolError, match="too long"):
+        tool.needs({"url": "https://s.test/" + "a" * 5000}, ctx)
+    for encoded in ("%74vly-x", "tvly%252Dx"):
+        guarded = context(tmp_path, lambda r: answer())
+        guarded.redact = lambda text: text.replace("tvly-x", "[redacted]")
+        with pytest.raises(ToolError, match="API key"):
+            await tool.run({"url": f"https://s.test/?k={encoded}"}, guarded)
+    assert [r["url"] for r in parse_duckduckgo(
+        '<a class="result__a" href="https://good.test/">G</a>'
+        '<a class="result__a" href="http://[bad">B</a>')] == ["https://good.test/"]
+
+
+def test_catalogue_without_options_keeps_the_name_rules():
+    provider, model = fetched("groq", "openai/gpt-oss-120b", {"reasoning": True})
+    assert model.thinking is None
+    assert thinking_capability(provider, model).levels == ("low", "medium", "high")
+
+
+def test_address_classification():
+    for host in ("127.0.0.1", "::1", "fe80::1%wlan0", "::ffff:10.0.0.1", "64:ff9b::7f00:1", "100.64.0.1"):
+        assert web.is_local(host), host
+    for host in ("93.184.216.34", "64:ff9b::5db8:d822", "127.0.0.1%.evil.example", "site.test"):
+        assert not web.is_local(host), host

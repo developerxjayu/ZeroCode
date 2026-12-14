@@ -62,6 +62,8 @@ def describe_thinking(provider: Provider, model: ModelInfo, entry: dict | None) 
                 "wire": "", "source": "the provider", "reasons": True}
     if provider.kind == "custom" or not entry or "reasoning" not in entry:
         return None
+    if entry.get("reasoning") and "reasoning_options" not in entry:
+        return None  # it thinks, but the catalogue does not say how to control it
     result = {"supported": False, "can_disable": False, "levels": [], "default": "", "wire": "",
               "source": "models.dev", "reasons": bool(entry.get("reasoning"))}
     if not entry.get("reasoning"):

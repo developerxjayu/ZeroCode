@@ -406,7 +406,7 @@ class Agent:
         title = call.name
         try:
             args = tool.validate(args)
-            title = tool.summary(args)
+            title = self.registry.secrets.redact(tool.summary(args))
             self._event("tool_start", id=call.id, name=call.name, title=title, subagent=subagent)
             signature = (call.name, json.dumps(args, sort_keys=True))
             if not subagent:
@@ -430,7 +430,8 @@ class Agent:
                     if not any(c == "external" for c, _ in needs):
                         raise
             allowed, reason = await run.permissions.authorize(
-                title, needs, self.registry.secrets.redact(preview))
+                title, [(c, self.registry.secrets.redact(d)) for c, d in needs],
+                self.registry.secrets.redact(preview))
             if not allowed:
                 return ToolResult(False, f"Permission denied: {reason}", title)
             return await tool.run(args, run.ctx)
