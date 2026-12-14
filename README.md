@@ -68,7 +68,10 @@ everything. Failures are counted on the line even while it is closed.
   service under *Settings → Web Search*. *Auto* uses Tavily when a key is saved.
 - `web_fetch` reads a page or a local server as text.
 
-DuckDuckGo works out of the box through a small built-in client. To use the
+DuckDuckGo sometimes refuses automated searches with a bot check (it does so to our CI
+servers); ZeroCode then says so, and Tavily is the reliable choice.
+
+DuckDuckGo needs no setup: a small built-in client is used. To use the
 [`ddgs`](https://pypi.org/project/ddgs/) search library on Termux, run
 `bash install.sh --with-ddgs`: part of it is written in Rust and has to be compiled on the
 phone. On ordinary Linux the installer includes it.
