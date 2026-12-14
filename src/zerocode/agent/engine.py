@@ -11,7 +11,8 @@ from typing import Callable
 from ..config import AIConfig, Settings
 from ..paths import data_dir
 from ..providers import Completion, ModelInfo, ModelUnavailable, Provider, ProviderError, Registry
-from ..providers.adapters import build_messages, build_payload, rejected_parameter
+from ..providers.adapters import (build_messages, build_payload, rejected_parameter,
+                                  thinking_capability)
 from ..providers.client import with_retries
 from ..storage import Session, Store, StorageError
 from ..tools import ToolContext, ToolError, ToolResult, tools_for
@@ -103,6 +104,9 @@ class Agent:
             ("Maximum agent steps", str(ai.max_steps or "Unlimited")),
             ("Request parameters", json.dumps(sent)),
         ]
+        capability = thinking_capability(provider, model)
+        offered = ", ".join(capability.levels) or ("on/off" if capability.supported else "none")
+        rows.append(("Thinking options", f"{offered} (from {capability.source})"))
         return rows + [("Note", note) for note in notices]
 
     # -- main loop ----------------------------------------------------------
@@ -122,7 +126,10 @@ class Agent:
             return "error"
         run = _Run(
             session=session, settings=settings, provider=provider, model=model,
-            ctx=ToolContext(root, data_dir(), settings.ai),
+            ctx=ToolContext(root, data_dir(), settings.ai, web_search=settings.web_search,
+                            tavily_key=self.registry.secrets.get("tavily"),
+                            redact=self.registry.secrets.redact,
+                            transport=self.registry.client.transport),
             permissions=Permissions(settings.permissions, self.approve,
                                     self.grants.setdefault(session.id, set())),
             requests=asyncio.Semaphore(settings.ai.request_concurrency),

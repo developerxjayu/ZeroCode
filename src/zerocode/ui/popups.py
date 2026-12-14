@@ -299,15 +299,16 @@ class Form(Popup):
 class Busy(Popup):
     """Shown while a network call runs. Esc cancels it."""
 
-    def __init__(self, message: str, work):
+    def __init__(self, message: str, work, title: str = "Please wait"):
         super().__init__()
+        self.title_text = title
         self.message = message
         self.work = work
         self.job: asyncio.Task | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="popup-box"):
-            yield self.header("Please wait")
+            yield self.header(self.title_text)
             yield Static(self.message, classes="popup-help", markup=False)
 
     def on_mount(self) -> None:

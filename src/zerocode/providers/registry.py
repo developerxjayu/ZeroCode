@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from ..secrets import Secrets
 from ..storage import Session, Store, new_id
+from .adapters import Thinking, describe_thinking, thinking_capability
 from .base import PRESETS, THINKING_STYLES, ModelInfo, Provider, ProviderError, validate_base_url
+from .catalog import Catalog
 from .client import ProviderClient
 
 
@@ -17,6 +19,7 @@ class Registry:
         self.store = store
         self.secrets = secrets
         self.client = client or ProviderClient()
+        self.catalog = Catalog(secrets.path.parent, self.client.transport)
 
     def providers(self) -> list[Provider]:
         """The four built-ins (configured or not) followed by custom providers."""
@@ -76,10 +79,49 @@ class Registry:
         current = self.get(provider.id) or provider
         found = {m.id for m in models}
         models += [m for m in current.models if m.id in current.enabled and m.id not in found]
+        for model in models:  # keep what was fetched when the model was selected
+            old = current.model(model.id)
+            if old and old is not model:
+                model.thinking = old.thinking
+                model.context_length = model.context_length or old.context_length
+                model.max_output = model.max_output or old.max_output
         current.models = models
         self.save(current)
         provider.models = models
         return models
+
+    async def fetch_model_config(self, provider_id: str, model_id: str) -> Thinking | None:
+        """Look up a model's thinking levels and limits and remember them."""
+        provider = self.get(provider_id)
+        model = provider.model(model_id) if provider else None
+        if model is None:
+            return None
+        live = None
+        if provider.kind == "openrouter":  # its model list is detailed and current
+            try:
+                listed = await self.client.list_models(provider, self.secrets.get(provider_id), 15)
+                live = next((m for m in listed if m.id == model_id), None)
+            except ProviderError:
+                pass
+        entry = await self.catalog.lookup(provider.kind, model_id)
+        # Re-read: settings may have changed while we were waiting.
+        provider = self.get(provider_id)
+        model = provider.model(model_id) if provider else None
+        if model is None:
+            return None
+        if live:
+            model.reasoning = live.reasoning
+            model.supported_parameters = live.supported_parameters
+            model.context_length = live.context_length or model.context_length
+            model.max_output = live.max_output or model.max_output
+        limit = (entry or {}).get("limit") or {}
+        model.context_length = model.context_length or int(limit.get("context") or 0)
+        model.max_output = model.max_output or int(limit.get("output") or 0)
+        found = describe_thinking(provider, model, entry)
+        if found is not None:
+            model.thinking = found  # otherwise keep what an earlier fetch learned
+        self.save(provider)
+        return thinking_capability(provider, model)
 
     def add_manual_model(self, provider_id: str, model_id: str) -> None:
         provider = self.get(provider_id)

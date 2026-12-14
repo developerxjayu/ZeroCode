@@ -1,0 +1,114 @@
+"""The Help page: keys, menus, commands and where things are kept."""
+
+from __future__ import annotations
+
+from rich.table import Table
+from rich.text import Text
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Vertical, VerticalScroll
+from textual.widgets import Static
+
+from .. import __version__
+from ..config import PERMISSIONS, Settings
+from ..paths import data_dir
+from .popups import Popup
+
+KEYS = (
+    ("enter", "send the message"),
+    ("ctrl+j", "new line (shift+enter where the terminal supports it)"),
+    ("esc esc", "stop the agent"),
+    ("tab", "switch Build / Ask"),
+    ("ctrl+p", "menu (ctrl+home where the terminal sends it)"),
+    ("ctrl+o", "choose a model"),
+    ("ctrl+t", "choose the thinking level"),
+    ("ctrl+e", "show or hide the latest agent steps"),
+    ("ctrl+n", "new chat"),
+    ("ctrl+q", "quit"),
+    ("esc", "close a popup or go back"),
+)
+MENU = (
+    ("Chat", "new chat, resume or delete earlier ones"),
+    ("Projects", "create projects, their sessions, files and editor"),
+    ("Settings", "providers, AI Config, default model and agent, permissions, web search, general"),
+    ("Help", "this page"),
+)
+TOOLS = (
+    ("read, list", "look at files and folders"),
+    ("glob, grep", "find files and text"),
+    ("write, edit, patch", "create and change files (Build only)"),
+    ("shell", "run a command (Build only)"),
+    ("delegate", "give a task to a read-only subagent"),
+    ("web_search", "search with Tavily or DuckDuckGo"),
+    ("web_fetch", "read a web page or local server"),
+)
+COMMANDS = (
+    ("zerocode", "start in the current folder"),
+    ("zerocode FOLDER", "start in that folder"),
+    ("zerocode --no-mouse", "turn off touch, so tapping opens the keyboard"),
+    ("zerocode --doctor", "print diagnostic information"),
+    ("zerocode --version", "print the version"),
+    ("zerocode --help", "list the command options"),
+)
+
+
+def _table(rows) -> Table:
+    table = Table.grid(padding=(0, 2))
+    table.add_column(style="bold", max_width=20)
+    table.add_column()
+    for left, right in rows:
+        table.add_row(Text(left), Text(right))
+    return table
+
+
+class HelpScreen(Popup):
+    BINDINGS = [
+        Binding("up", "scroll(-1)", show=False, priority=True),
+        Binding("down", "scroll(1)", show=False, priority=True),
+        Binding("pageup", "scroll(-10)", show=False, priority=True),
+        Binding("pagedown", "scroll(10)", show=False, priority=True),
+    ]
+
+    def __init__(self, settings: Settings):
+        super().__init__()
+        self.settings = settings
+
+    def sections(self):
+        yield f"ZeroCode {__version__}", Text(
+            "A coding agent for your terminal. Ask for a change and it reads the project, edits files, "
+            "runs commands and reports what actually happened.")
+        yield "Keys", _table(KEYS)
+        yield "Menu", _table(MENU)
+        yield "Modes", _table((("Build", "reads, edits and runs commands"),
+                               ("Ask", "read-only: explains and searches, changes nothing")))
+        yield "Chat screen", Text(
+            "Tap the mode, model or thinking level under the input to change it. "
+            "The agent's work is folded into lines such as “+ 1 command, 2 thoughts”; "
+            "tap one (or press ctrl+e) to see the details.")
+        yield "Thinking level", Text(
+            "When you choose a model, its supported levels are fetched and offered. "
+            "“Default” lets the model decide.")
+        yield "Tools the agent uses", _table(TOOLS)
+        yield "Permissions now", _table(
+            tuple((label, self.settings.permissions[name]) for name, (label, _) in PERMISSIONS.items()))
+        yield "Web search", Text(
+            "DuckDuckGo needs no key. For Tavily, add a key under Settings → Web Search.")
+        yield "Commands", _table(COMMANDS)
+        yield "Project instructions", Text("Put rules for the agent in an AGENTS.md file in the project.")
+        yield "Your data", Text(f"Settings, chats, keys and logs are in {data_dir()}.")
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="popup-box help-box"):
+            yield self.header("Help")
+            with VerticalScroll(classes="help-text"):
+                for title, body in self.sections():
+                    yield Static(Text(title, style="bold #7aa2f7"))
+                    yield Static(body)
+                    yield Static("")
+            yield Static("↑↓ scroll · esc back", classes="popup-help")
+
+    def on_mount(self) -> None:
+        self.query_one(VerticalScroll).focus()
+
+    def action_scroll(self, lines: int) -> None:
+        self.query_one(VerticalScroll).scroll_relative(y=lines, animate=False)

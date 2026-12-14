@@ -22,6 +22,7 @@ Screen { background: #0a0a0a; color: #e0e0e0; }
 #chip-mode.ask { color: #f5a97f; }
 #chip-model { color: #e0e0e0; }
 #chip-provider, #chip-thinking, .sep { color: #808080; }
+#chip-thinking.on { color: #f5a623; text-style: bold; }
 .sep { width: auto; }
 #statusbar { height: 1; padding: 0 1; margin-top: 1; }
 #status { width: 1fr; color: #808080; text-wrap: nowrap; text-overflow: ellipsis; }
@@ -46,6 +47,10 @@ Screen.narrow #usage, Screen.narrow .wide-only, Screen.narrow #chip-provider { d
 }
 .assistant { margin: 1 0 0 0; padding: 0; background: transparent; }
 .assistant MarkdownFence { margin: 0 0 1 0; max-height: 30; }
+.steps { height: auto; margin: 1 0 0 0; }
+.steps-header { height: auto; color: #808080; }
+.steps-header:hover, .steps-header:focus { color: #e0e0e0; background: #222222; }
+.steps-body { height: auto; padding: 0 0 0 2; }
 .thinking, .tool { background: transparent; border: none; padding: 0; margin: 0; }
 .thinking > CollapsibleTitle, .tool > CollapsibleTitle { color: #808080; padding: 0; }
 .tool > CollapsibleTitle:focus, .thinking > CollapsibleTitle:focus { background: #222222; }
@@ -86,6 +91,8 @@ ModalScreen { align: center middle; background: #000000 65%; }
 .form-error { color: #ed8796; padding: 0 1; height: auto; }
 .form-buttons { height: 1; padding: 0 1; }
 .form-buttons Button { margin-right: 2; }
+.help-box { width: 72; max-height: 96%; }
+.help-text { height: auto; max-height: 1fr; padding: 0 1; scrollbar-size-vertical: 1; }
 
 /* ---- editor ----------------------------------------------------------- */
 #editor-head { height: 1; padding: 0 1; background: #161616; }

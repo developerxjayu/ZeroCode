@@ -19,10 +19,13 @@ PLAIN_LEVELS = ("low", "medium", "high")
 
 @dataclass(frozen=True)
 class Thinking:
-    supported: bool
+    supported: bool  # True when there is something the user can change
     can_disable: bool = False
     levels: tuple = ()  # empty with supported=True means on/off only
     note: str = ""
+    default: str = ""  # the model's own default level, when known
+    wire: str = ""  # NVIDIA: "effort" or "template"
+    source: str = "built-in rules"
 
 
 def _gemini_version(model_id: str) -> float:
@@ -43,41 +46,74 @@ def _nvidia_style(model_id: str) -> str:
     return ""
 
 
-def thinking_capability(provider: Provider, model: ModelInfo) -> Thinking:
+def _ordered(efforts) -> tuple:
+    return tuple(level for level in LEVELS if level in efforts)
+
+
+def describe_thinking(provider: Provider, model: ModelInfo, entry: dict | None) -> dict | None:
+    """What the provider or the catalogue says about this model, or None if neither does."""
+    info = model.reasoning if isinstance(model.reasoning, dict) else None
+    if info and info.get("supported_efforts"):
+        efforts = set(info["supported_efforts"])
+        levels = _ordered(efforts)
+        can_disable = not info.get("mandatory")
+        return {"supported": bool(levels) or can_disable, "can_disable": can_disable,
+                "levels": list(levels), "default": str(info.get("default_effort") or ""),
+                "wire": "", "source": "the provider", "reasons": True}
+    if provider.kind == "custom" or not entry or "reasoning" not in entry:
+        return None
+    result = {"supported": False, "can_disable": False, "levels": [], "default": "", "wire": "",
+              "source": "models.dev", "reasons": bool(entry.get("reasoning"))}
+    if not entry.get("reasoning"):
+        return result
+    options = {item.get("type"): item for item in entry.get("reasoning_options") or []
+               if isinstance(item, dict)}
+    values = set((options.get("effort") or {}).get("values") or [])
+    levels = _ordered(values)
+    toggle = "toggle" in options
+    budget = options.get("budget_tokens")
+    can_disable = toggle or "none" in values or (budget is not None and budget.get("min") == 0)
+    if provider.kind == "gemini" and budget is not None and not levels:
+        levels = PLAIN_LEVELS  # the OpenAI-compatible endpoint maps levels onto budgets
+    wire = ""
+    if provider.kind == "nvidia":
+        wire = "effort" if levels else "template"
+    result.update(supported=bool(levels) or can_disable, can_disable=can_disable,
+                  levels=list(levels), wire=wire, none="none" in values)
+    return result
+
+
+def _rules(provider: Provider, model: ModelInfo) -> Thinking:
+    """Used until the model's details are fetched, or when nobody publishes them."""
     name = model.id.lower()
     unsupported = Thinking(False, note=f"{model.id} has no known thinking control.")
     if provider.kind == "gemini":
         version = _gemini_version(name)
         if version < 2.5 or any(word in name for word in ("image", "tts", "embedding", "audio")):
             return unsupported
-        can_disable = version == 2.5 and "pro" not in name
-        return Thinking(True, can_disable, PLAIN_LEVELS)
+        return Thinking(True, version == 2.5 and "pro" not in name, PLAIN_LEVELS)
     if provider.kind == "openrouter":
-        info = model.reasoning
-        if info is None and "reasoning" not in model.supported_parameters:
+        if model.reasoning is None and "reasoning" not in model.supported_parameters:
             return unsupported
-        info = info or {}
-        efforts = set(info.get("supported_efforts") or PLAIN_LEVELS)
-        levels = [level for level in PLAIN_LEVELS if level in efforts]
-        if efforts & {"max", "xhigh"}:
-            levels.append("maximum")
-        return Thinking(True, not info.get("mandatory"), tuple(levels))
+        info = model.reasoning or {}
+        levels = _ordered(set(info.get("supported_efforts") or ())) or PLAIN_LEVELS
+        return Thinking(True, not info.get("mandatory"), levels)
     if provider.kind == "groq":
         if "gpt-oss" in name and "safeguard" not in name:
             return Thinking(True, False, PLAIN_LEVELS)
-        if "qwen3" in name:
-            return Thinking(True, True, PLAIN_LEVELS)
+        if "qwen3" in name:  # the older 32B model only switches on and off
+            return Thinking(True, True, () if "qwen3-32b" in name else PLAIN_LEVELS)
         if "muse-spark" in name:
-            return Thinking(True, False, LEVELS)
+            return Thinking(True, False, LEVELS[:-1])
         return unsupported
     if provider.kind == "nvidia":
         style = _nvidia_style(name)
         if style == "effort":
-            return Thinking(True, False, PLAIN_LEVELS)
+            return Thinking(True, False, PLAIN_LEVELS, wire="effort")
         if style == "nemotron":
-            return Thinking(True, True, ("low", "high"))
+            return Thinking(True, True, ("low", "high"), wire="template")
         if style:
-            return Thinking(True, True, ())
+            return Thinking(True, True, (), wire="template")
         return unsupported
     if provider.thinking_style == "none":
         return Thinking(False, note="Set this provider's thinking style under Settings → API Providers.")
@@ -85,8 +121,23 @@ def thinking_capability(provider: Provider, model: ModelInfo) -> Thinking:
     return Thinking(True, True, levels)
 
 
-def _pick_level(level: str, levels: tuple) -> str:
-    if level in levels or not levels:
+def thinking_capability(provider: Provider, model: ModelInfo) -> Thinking:
+    found = model.thinking
+    if not isinstance(found, dict) or provider.kind == "custom" and provider.thinking_style == "none":
+        return _rules(provider, model)
+    note = ""
+    if not found.get("supported"):
+        note = (f"{model.id} always thinks; the level cannot be changed." if found.get("reasons")
+                else f"{model.id} does not have a thinking setting.")
+    return Thinking(bool(found.get("supported")), bool(found.get("can_disable")),
+                    tuple(found.get("levels") or ()), note, found.get("default") or "",
+                    found.get("wire") or "", found.get("source") or "")
+
+
+def pick_level(level: str, levels: tuple) -> str:
+    """The closest level the model offers, preferring the next one down."""
+    level = "max" if level == "maximum" else level
+    if level in levels or not levels or level not in LEVELS:
         return level
     wanted = LEVELS.index(level)
     lower = [item for item in levels if LEVELS.index(item) <= wanted]
@@ -107,9 +158,11 @@ def _apply_thinking(payload: dict, provider: Provider, model: ModelInfo,
         notices.append(f"Thinking cannot be turned off for {model.id}.")
         return
     on = thinking == "on"
-    picked = _pick_level(level, capability.levels)
+    level = "max" if level == "maximum" else level
+    picked = pick_level(level, capability.levels)
     if on and capability.levels and picked != level:
         notices.append(f"{model.id} does not offer “{level}” thinking; using “{picked}”.")
+    has_levels = bool(capability.levels)
 
     kind = provider.kind
     if kind == "custom":
@@ -117,20 +170,20 @@ def _apply_thinking(payload: dict, provider: Provider, model: ModelInfo,
     elif kind == "openrouter":
         style = "reasoning_object"
     elif kind == "nvidia":
-        family = _nvidia_style(model.id)
-        style = {"effort": "reasoning_effort"}.get(family, "chat_template_kwargs")
+        style = "reasoning_effort" if capability.wire == "effort" else "chat_template_kwargs"
+        # A model with levels but no "none" effort is switched off through its template.
+        if not on and style == "reasoning_effort" and not (model.thinking or {}).get("none"):
+            style = "chat_template_kwargs"
     else:
         style = "reasoning_effort"
 
     if style == "reasoning_effort":
-        value = "xhigh" if picked == "maximum" else picked
-        payload["reasoning_effort"] = value if on else "none"
+        payload["reasoning_effort"] = (picked if has_levels else "default") if on else "none"
     elif style == "reasoning_object":
-        value = picked
-        if picked == "maximum":
-            efforts = (model.reasoning or {}).get("supported_efforts") or []
-            value = "max" if "max" in efforts else "xhigh"
-        payload["reasoning"] = {"effort": value if on else "none"}
+        if not on:
+            payload["reasoning"] = {"effort": "none"}
+        else:
+            payload["reasoning"] = {"effort": picked} if has_levels else {"enabled": True}
     else:
         family = _nvidia_style(model.id) if kind == "nvidia" else "enable_thinking"
         key = "thinking" if family == "thinking" else "enable_thinking"

@@ -19,11 +19,13 @@ from .. import config, projects
 from ..agent import PermissionRequest
 from ..paths import data_dir
 from ..providers import Provider, ProviderError
-from ..providers.adapters import thinking_capability
+from ..providers.adapters import pick_level, thinking_capability
 from ..providers.base import THINKING_STYLES, validate_base_url
 from ..secrets import mask
 from ..storage import Session, StorageError
+from ..tools import web
 from .editor import EditorScreen
+from .help import HelpScreen
 from .popups import Busy, Checklist, Field, Form, Item, Menu
 from .text import reveal, sanitize, shorten
 
@@ -43,9 +45,9 @@ async def confirm(app, title: str, action: str, detail: str = "") -> bool:
     return choice == "yes"
 
 
-async def busy(app, message: str, work):
+async def busy(app, message: str, work, title: str = "Please wait"):
     """Run a network call behind a popup. Returns the result or None."""
-    outcome = await app.ask(Busy(message, work))
+    outcome = await app.ask(Busy(message, work, title))
     if outcome is None:
         return None
     ok, value = outcome
@@ -122,38 +124,68 @@ async def model_menu(app, for_default: bool = False) -> None:
             app.update_settings(default_model=[provider_id, model_id])
         else:
             app.set_model(provider_id, model_id)
+        capability = await configure_model(app, provider_id, model_id)
+        if capability and capability.supported:
+            await thinking_menu(app, (provider_id, model_id), for_default)
     app.refresh_composer()
 
 
-async def thinking_menu(app) -> None:
-    pair = app.selected_model()
+async def configure_model(app, provider_id: str, model_id: str):
+    """Fetch a model's thinking levels and limits behind a popup."""
+    capability = await busy(app, f"Fetching AI config for {model_id}…",
+                            app.registry.fetch_model_config(provider_id, model_id),
+                            "Fetching AI config")
+    app.refresh_composer()
+    return capability
+
+
+LEVEL_NAMES = {"minimal": "Minimal", "low": "Low", "medium": "Medium", "high": "High",
+               "xhigh": "Extra high", "max": "Max"}
+
+
+def current_model(app, pair):
     provider = app.registry.get(pair[0]) if pair else None
     model = provider.model(pair[1]) if provider else None
+    return (provider, model) if model else (None, None)
+
+
+async def thinking_menu(app, pair=None, for_default: bool = False) -> None:
+    pair = pair or app.selected_model()
+    provider, model = current_model(app, pair)
     if model is None:
         app.warn("Select a model first.")
         return
-    capability = thinking_capability(provider, model)
-    mode, level = app.thinking()
-    off_note = "" if capability.can_disable else "not available for this model"
-    items = [
-        Item("auto", "Auto", "model default"),
-        Item("off", "Thinking OFF", off_note, disabled=not capability.can_disable),
-    ]
-    if capability.levels:
-        for name in config.LEVELS:
-            offered = name in capability.levels
-            items.append(Item(f"on:{name}", f"Thinking ON · {name.title()}",
-                              "" if offered else "not supported", disabled=not offered))
-    else:
-        items.append(Item(f"on:{level}", "Thinking ON", "" if capability.supported else "not supported",
-                          disabled=not capability.supported))
-    selected = f"on:{level}" if mode == "on" else mode
-    note = capability.note if not capability.supported else BACK_HINT
-    choice = await app.ask(Menu(f"Thinking · {shorten(model.id, 30)}", items, selected=selected,
-                                search=False, footer=note))
-    if choice:
-        state, _, picked = choice.partition(":")
-        app.set_thinking(state, picked or level)
+    if model.thinking is None and provider.kind != "custom":
+        await configure_model(app, *pair)
+    while True:
+        provider, model = current_model(app, pair)
+        if model is None:
+            return
+        capability = thinking_capability(provider, model)
+        mode, level = app.thinking()
+        default = f" · {capability.default}" if capability.default else ""
+        items = [Item("auto", "Default", f"model decides{default}")]
+        if capability.supported:
+            if capability.can_disable:
+                items.append(Item("off", "Off", "no thinking"))
+            items += [Item(f"on:{name}", LEVEL_NAMES[name]) for name in capability.levels]
+            if not capability.levels:
+                items.append(Item(f"on:{level}", "On"))
+        items.append(Item("fetch", "⟳ Fetch again", f"from {capability.source}"))
+        selected = f"on:{pick_level(level, capability.levels)}" if mode == "on" else mode
+        note = BACK_HINT if capability.supported else capability.note
+        choice = await app.ask(Menu(f"Thinking level · {shorten(model.id, 30)}", items,
+                                    selected=selected, search=False, footer=note))
+        if choice == "fetch":
+            await configure_model(app, *pair)
+            continue
+        if choice:
+            state, _, picked = choice.partition(":")
+            if for_default:
+                app.update_settings(thinking=state, thinking_level=picked or level)
+            else:
+                app.set_thinking(state, picked or level)
+        return
 
 
 # -- main menu ----------------------------------------------------------------
@@ -164,10 +196,14 @@ async def main_menu(app) -> None:
             Item("chat", "Chat", "new · history", section="Go to"),
             Item("projects", "Projects", "files · sessions", section="Go to"),
             Item("settings", "Settings", "providers · AI", section="Go to"),
+            Item("help", "Help", "keys · commands", section="Go to"),
         ], selected=selected, footer=f"{BACK_HINT} · ctrl+q quit"))
         if choice is None:
             return
         selected = choice
+        if choice == "help":
+            await app.ask(HelpScreen(app.settings))
+            continue
         handler = {"chat": chat_menu, "projects": projects_menu, "settings": settings_menu}[choice]
         if await handler(app):
             return
@@ -368,6 +404,7 @@ async def settings_menu(app) -> bool:
             Item("model", "Default Model", shorten(default[1], 26) if default else "none"),
             Item("agent", "Default Agent", settings.default_mode.title()),
             Item("permissions", "Permissions"),
+            Item("web", "Web Search", SEARCH_NAMES[settings.web_search]),
             Item("general", "General Settings"),
         ], selected=selected, footer=BACK_HINT))
         if choice is None:
@@ -387,8 +424,50 @@ async def settings_menu(app) -> bool:
                 app.refresh_composer()
         elif choice == "permissions":
             await permissions_menu(app)
+        elif choice == "web":
+            await web_menu(app)
         else:
             await general_menu(app)
+
+
+SEARCH_NAMES = {"auto": "Auto", "tavily": "Tavily", "duckduckgo": "DuckDuckGo"}
+
+
+async def web_menu(app) -> None:
+    selected = None
+    while True:
+        choice_now = app.settings.web_search
+        key = app.secrets.get("tavily")
+        items = [Item("service", "Search service", SEARCH_NAMES[choice_now],
+                      help="Auto uses Tavily when a key is saved, otherwise DuckDuckGo."),
+                 Item("key", "Tavily API key", mask(key))]
+        if key:
+            items.append(Item("forget", "Remove Tavily key"))
+        how = "ddgs library" if web.library() else "built-in (ddgs library not installed)"
+        choice = await app.ask(Menu("Web Search", items, selected=selected, search=False,
+                                    footer=f"DuckDuckGo: {how}"))
+        if choice is None:
+            return
+        selected = choice
+        if choice == "service":
+            picked = await app.ask(Menu("Search service", [
+                Item(name, label) for name, label in SEARCH_NAMES.items()],
+                selected=choice_now, search=False))
+            if picked:
+                app.update_settings(web_search=picked)
+        elif choice == "key":
+            def validate(values):
+                if not values["key"].strip():
+                    return "Paste your Tavily key, or press Cancel."
+                try:
+                    app.secrets.set("tavily", values["key"])
+                except OSError as error:
+                    return str(error)
+
+            await app.ask(Form("Tavily API key", [Field("key", "API key", password=True,
+                                                        placeholder="tvly-…")], validate=validate))
+        elif await confirm(app, "Remove the Tavily key?", "Remove"):
+            app.secrets.delete("tavily")
 
 
 async def permissions_menu(app) -> None:
@@ -595,6 +674,10 @@ async def fetch_and_select(app, provider_id: str) -> bool:
     if models is None:
         return False
     await models_menu(app, provider_id)
+    pair = app.selected_model()
+    _, model = current_model(app, pair)
+    if model is not None and pair[0] == provider_id and model.thinking is None:
+        await configure_model(app, *pair)
     return True
 
 

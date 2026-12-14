@@ -30,6 +30,10 @@ class ToolContext:
     data_dir: Path
     ai: AIConfig
     delegate: Callable[[str, str], Awaitable[ToolResult]] | None = None
+    web_search: str = "auto"  # which search service to use
+    tavily_key: str = ""
+    redact: Callable[[str], str] = str  # strips saved API keys from anything sent out
+    transport: object = None  # tests inject a mock HTTP transport
 
     def resolve(self, raw: str) -> Path:
         """Turn a model-supplied path into an absolute one.

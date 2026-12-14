@@ -49,6 +49,8 @@ def doctor() -> int:
     print(f"Terminal: {size.columns}x{size.lines}")
     print(f"Textual {textual.__version__}, SQLite {sqlite3.sqlite_version}")
     print(f"Data folder: {data_dir()}")
+    from .tools import web
+    print(f"DuckDuckGo search: {'ddgs library' if web.library() else 'built-in (ddgs not installed)'}")
     for tool in ("bash", "git", "rg"):
         print(f"{tool}: {shutil.which(tool) or 'not found'}")
     return 0

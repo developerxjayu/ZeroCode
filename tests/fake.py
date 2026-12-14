@@ -30,12 +30,15 @@ class FakeProvider:
         self.requests: list[dict] = []
         self.headers: list[dict] = []
         self.counter = 0
+        self.catalog: dict = {}  # served as the models.dev catalogue
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.headers.append(dict(request.headers))
+        if request.url.host == "models.dev":
+            return httpx.Response(200, json=self.catalog)
         if request.url.path.endswith("/key"):
             ok = request.headers.get("authorization") == "Bearer good-key-123456"
             return httpx.Response(200 if ok else 401, json={"error": {"message": "bad key"}})

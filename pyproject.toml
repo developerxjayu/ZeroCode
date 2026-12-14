@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zerocode"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lightweight autonomous coding agent for the terminal, built for Android Termux"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -15,6 +15,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Needs compiled parts, so it is optional. Without it a built-in search is used.
+search = ["ddgs>=9"]
 dev = ["pytest>=8", "pytest-asyncio>=0.24"]
 
 [project.scripts]

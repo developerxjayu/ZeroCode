@@ -93,7 +93,7 @@ def test_thinking_parameters_differ_by_provider():
     body, notes = payload("gemini", "gemini-3.8-flash", "off")
     assert "reasoning_effort" not in body and "cannot be turned off" in notes[0]
     router = ModelInfo("m", reasoning={"supported_efforts": ["low", "high", "xhigh"]})
-    assert payload("openrouter", router, level="maximum")[0]["reasoning"] == {"effort": "xhigh"}
+    assert payload("openrouter", router, level="max")[0]["reasoning"] == {"effort": "xhigh"}
     assert payload("openrouter", router, level="medium")[0]["reasoning"] == {"effort": "low"}
     assert "reasoning" not in payload("openrouter", "plain")[0]
     qwen = payload("groq", "qwen/qwen3.8-27b", tools=[{}])[0]

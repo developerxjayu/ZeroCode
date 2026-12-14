@@ -7,7 +7,8 @@ from typing import Any
 
 MODES = ("build", "ask")
 THINKING = ("auto", "on", "off")
-LEVELS = ("low", "medium", "high", "maximum")
+LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")
+WEB_SEARCH = ("auto", "tavily", "duckduckgo")
 PERMISSION_VALUES = ("allow", "ask", "deny")
 
 
@@ -161,6 +162,9 @@ PERMISSIONS = {
     "delete": ("Delete files", "ask"),
     "external": ("Access outside the project", "ask"),
     "destructive": ("Potentially destructive commands", "ask"),
+    "search": ("Search the web", "allow"),
+    "fetch": ("Fetch web pages", "ask"),
+    "local": ("Fetch local network addresses", "ask"),
 }
 
 
@@ -190,6 +194,7 @@ class Settings:
     mouse: bool = True
     show_reasoning: bool = True
     menu_key: str = "ctrl+p"
+    web_search: str = "auto"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -208,6 +213,10 @@ class Settings:
             settings.default_mode = "build"
         if settings.thinking not in THINKING:
             settings.thinking = "auto"
+        if settings.thinking_level == "maximum":  # the name used by earlier versions
+            settings.thinking_level = "max"
         if settings.thinking_level not in LEVELS:
             settings.thinking_level = "medium"
+        if settings.web_search not in WEB_SEARCH:
+            settings.web_search = "auto"
         return settings

@@ -5,6 +5,8 @@ from __future__ import annotations
 from rich.syntax import Syntax
 from rich.text import Text
 from textual import events
+from textual.binding import Binding
+from textual.containers import Vertical
 from textual.content import Content
 from textual.message import Message
 from textual.widgets import Collapsible, Static, TextArea
@@ -90,9 +92,12 @@ class Note(Static):
 class ToolBlock(Collapsible):
     """One tool call: a summary line that expands to the output or diff."""
 
-    def __init__(self, title: str):
+    def __init__(self, title: str, name: str = ""):
         self.body = Static("", markup=False, classes="tool-body")
         self.label = title
+        self.step_kind = STEP_KINDS.get(name, "tool call")
+        self.failed = False
+        self.group: StepGroup | None = None
         super().__init__(self.body, title=self._heading("⋯", title), collapsed=True, classes="tool")
 
     @staticmethod
@@ -107,12 +112,121 @@ class ToolBlock(Collapsible):
             removed = sum(1 for x in lines if x.startswith("-") and not x.startswith("---"))
             stats = f"  +{added} -{removed}"
         self.title = self._heading("✓" if ok else "✗", title + stats)
+        self.failed = not ok
         self.set_class(not ok, "tool-failed")
         if diff and ok:
             self.body.update(Syntax(sanitize(diff[:20000]), "diff", theme="ansi_dark",
                                     word_wrap=True, background_color="default"))
         else:
             self.body.update(sanitize(output[:6000]) + ("\n…" if len(output) > 6000 else ""))
+        if self.group:
+            self.group.summarise()
+
+
+class Thought(Collapsible):
+    """The reasoning a model showed before answering or calling a tool."""
+
+    step_kind = "thought"
+    failed = False
+
+    def __init__(self, text: str = ""):
+        self.body = Static(text, markup=False, classes="thinking-body")
+        super().__init__(self.body, title="Thinking", collapsed=True, classes="thinking")
+
+
+# Tool name → what it is called in the summary line.
+STEP_KINDS = {"shell": "command", "write": "edit", "edit": "edit", "patch": "edit", "read": "read",
+              "list": "read", "glob": "search", "grep": "search", "web_search": "web search",
+              "web_fetch": "page", "delegate": "subagent"}
+_ORDER = ("command", "edit", "read", "search", "web search", "page", "subagent", "tool call", "thought")
+
+
+def summary_text(entries: list) -> tuple[str, int]:
+    """("1 command, 2 thoughts", number of failures) for a run of steps."""
+    counts: dict[str, int] = {}
+    for entry in entries:
+        counts[entry.step_kind] = counts.get(entry.step_kind, 0) + 1
+    parts = []
+    for kind in _ORDER:
+        number = counts.get(kind)
+        if number:
+            plural = kind + ("es" if kind.endswith(("ch",)) else "s")
+            parts.append(f"{number} {kind if number == 1 else plural}")
+    return ", ".join(parts), sum(entry.failed for entry in entries)
+
+
+class StepHeader(Static, can_focus=True):
+    """The "+ 1 command, 2 thoughts" line. Tap it, or focus it and press Enter."""
+
+    BINDINGS = [Binding("enter,space", "toggle", "Show steps", show=False)]
+
+    class Toggle(Message):
+        pass
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        self.post_message(self.Toggle())
+
+    def action_toggle(self) -> None:
+        self.post_message(self.Toggle())
+
+
+class StepGroup(Vertical):
+    """The work done between two pieces of answer text, folded into one line."""
+
+    def __init__(self, entries: list | None = None):
+        self.entries: list = []
+        self.opened = False
+        self.header = StepHeader("", markup=False, classes="steps-header")
+        for entry in entries or []:
+            self._adopt(entry)
+        self.body = Vertical(*self.entries, classes="steps-body")
+        super().__init__(self.header, self.body, classes="steps")
+        self.body.display = False
+        self.summarise()
+
+    def _adopt(self, entry) -> None:
+        self.entries.append(entry)
+        entry.group = self
+
+    async def add(self, entry) -> None:
+        self._adopt(entry)
+        entry.collapsed = not self.opened
+        await self.body.mount(entry)
+        self.summarise()
+
+    async def discard(self, entry) -> None:
+        """Forget a step that a retry is about to redo."""
+        if entry in self.entries:
+            self.entries.remove(entry)
+            await entry.remove()
+        if self.entries:
+            self.summarise()
+        else:
+            await self.remove()
+
+    def summarise(self) -> None:
+        text, failed = summary_text(self.entries)
+        line = Text(f"{'−' if self.opened else '+'} {text}")
+        if failed:
+            line.append(f" · {failed} failed", style="#ed8796")
+        self.header.update(line)
+
+    def set_open(self, opened: bool) -> None:
+        self.opened = opened
+        for entry in self.entries:
+            entry.collapsed = not opened
+        self.body.display = opened
+        self.summarise()
+
+    def on_step_header_toggle(self, message: StepHeader.Toggle) -> None:
+        message.stop()
+        if not self.opened:
+            # Otherwise a view pinned to the bottom scrolls the opened steps away.
+            self.parent.release_anchor()
+        self.set_open(not self.opened)
+        if self.opened:
+            self.call_after_refresh(self.header.scroll_visible, animate=False, top=True)
 
 
 def changes_text(changes: list[dict], status: str, steps: int) -> str:

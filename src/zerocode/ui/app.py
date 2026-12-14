@@ -12,18 +12,20 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.screen import Screen
-from textual.widgets import Collapsible, Markdown, Static, TextArea
+from textual.widgets import Markdown, Static, TextArea
 
 from .. import config
 from ..agent import Agent, Event, PermissionRequest
 from ..paths import data_dir
 from ..providers import ModelUnavailable, ProviderClient, Registry
+from ..providers.adapters import pick_level, thinking_capability
 from ..secrets import Secrets
 from ..storage import Project, Session, StorageError, Store
 from . import menus
 from .editor import EditorScreen
 from .text import count, sanitize, shorten
-from .widgets import (Chip, Composer, Note, ToolBlock, UserMessage, changes_text, logo)
+from .widgets import (Chip, Composer, Note, StepGroup, Thought, ToolBlock, UserMessage,
+                      changes_text, logo)
 
 log = logging.getLogger("zerocode")
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -73,6 +75,7 @@ class ZeroCodeApp(App):
         Binding("ctrl+o", "model", "Model", priority=True),
         Binding("ctrl+t", "thinking", "Thinking", priority=True),
         Binding("ctrl+n", "new_chat", "New chat", priority=True),
+        Binding("ctrl+e", "steps", "Show steps", priority=True),
         Binding("ctrl+c", "stop_or_quit", "Stop", priority=True),
     ]
 
@@ -101,8 +104,9 @@ class ZeroCodeApp(App):
         self._outcome = ""
         self._stream = None
         self._markdown: Markdown | None = None
-        self._thought: Static | None = None
+        self._thought: Thought | None = None
         self._thought_text = ""
+        self._group: StepGroup | None = None
         self._tools: dict[str, ToolBlock] = {}
 
     def get_default_screen(self) -> Screen:
@@ -222,14 +226,24 @@ class ZeroCodeApp(App):
         provider = self.registry.get(pair[0]) if pair else None
         model_text = pair[1] if pair else "Select model"
         state, level = self.thinking()
-        thought = {"auto": "think:auto", "off": "think:off", "on": f"think:{level}"}[state]
+        model = provider.model(pair[1]) if provider else None
+        capability = thinking_capability(provider, model) if model else None
+        if capability and not capability.supported:
+            thought, state = "think:n/a", "auto"
+        else:
+            effort = pick_level(level, capability.levels) if capability else level
+            if capability and not capability.levels:
+                effort = "think:on"
+            thought = {"auto": "think:auto", "off": "think:off", "on": effort}[state]
         width = max(self.size.width, 30)
         name = provider.name if provider else ""
         show_provider = width >= 64
         room = width - 26 - (len(name) if show_provider else 0)
         main.query_one("#chip-model", Chip).update(shorten(model_text, max(room, 10)))
         main.query_one("#chip-provider", Chip).update(name if show_provider else "")
-        main.query_one("#chip-thinking", Chip).update(thought)
+        chip = main.query_one("#chip-thinking", Chip)
+        chip.update(thought)
+        chip.set_class(state == "on", "on")
         key = "ctrl+home" if self.settings.menu_key == "ctrl+home" else "ctrl+p"
         main.query_one("#menu-hint", Chip).update(f"{key} menu")
         self._refresh_status()
@@ -268,7 +282,7 @@ class ZeroCodeApp(App):
 
     # -- actions -------------------------------------------------------------
     def check_action(self, action: str, parameters: tuple) -> bool | None:
-        if action in ("menu", "menu_home", "model", "thinking", "new_chat"):
+        if action in ("menu", "menu_home", "model", "thinking", "new_chat", "steps"):
             return self.screen is self.screen_stack[0]
         if action == "stop_or_quit":
             return not isinstance(self.screen, EditorScreen)  # ctrl+c copies there
@@ -296,6 +310,15 @@ class ZeroCodeApp(App):
 
     def action_thinking(self) -> None:
         self.flow(menus.thinking_menu(self))
+
+    def action_steps(self) -> None:
+        """Open or close the most recent run of agent steps."""
+        groups = list(self.main.query(StepGroup))
+        if groups:
+            group = groups[-1]
+            if not group.opened:
+                self.main.query_one("#log", VerticalScroll).release_anchor()
+            group.set_open(not group.opened)
 
     def action_new_chat(self) -> None:
         self.new_chat(self.project)
@@ -398,7 +421,7 @@ class ZeroCodeApp(App):
 
     def _reset_view(self) -> None:
         self.main.query_one("#log", VerticalScroll).remove_children()
-        self._stream = self._markdown = self._thought = None
+        self._stream = self._markdown = self._thought = self._group = None
         self._tools = {}
         self._steps = (0, self.settings.ai.max_steps)
         self._outcome = ""
@@ -410,30 +433,37 @@ class ZeroCodeApp(App):
 
     def _render_history(self, session: Session) -> None:
         messages = self.store.messages(session.id)
-        widgets = []
+        widgets, steps = [], []
+
+        def show(*items) -> None:
+            if steps:
+                widgets.append(StepGroup(list(steps)))
+                steps.clear()
+            widgets.extend(items)
+
         if len(messages) > MAX_RENDERED:
             widgets.append(Note(f"{len(messages) - MAX_RENDERED} earlier messages are not shown."))
         for message in messages[-MAX_RENDERED:]:
             data = message.data
             if message.kind == "user" and not data.get("hidden"):
-                widgets.append(UserMessage(data["content"]))
+                show(UserMessage(data["content"]))
             elif message.kind == "assistant":
                 if data.get("reasoning") and self.settings.show_reasoning:
-                    widgets.append(self._thinking_block(sanitize(data["reasoning"]))[0])
+                    steps.append(Thought(sanitize(data["reasoning"])))
                 if data.get("content"):
-                    widgets.append(Markdown(sanitize(data["content"]), classes="assistant",
-                                            open_links=False))
+                    show(Markdown(sanitize(data["content"]), classes="assistant", open_links=False))
             elif message.kind == "tool":
-                block = ToolBlock(data.get("title") or data.get("name", "tool"))
-                block.finish(data.get("ok", False), data.get("title") or data.get("name", "tool"),
-                             data.get("content", ""), data.get("diff", ""))
-                widgets.append(block)
+                title = data.get("title") or data.get("name", "tool")
+                block = ToolBlock(title, data.get("name", ""))
+                block.finish(data.get("ok", False), title, data.get("content", ""), data.get("diff", ""))
+                steps.append(block)
             elif message.kind == "summary":
-                widgets.append(Note("— earlier context was compacted here —"))
+                show(Note("— earlier context was compacted here —"))
             elif message.kind == "notice":
                 text = changes_text(data.get("changes", []), data.get("status", ""), data.get("steps", 0))
                 if text:
-                    widgets.append(Note(text))
+                    show(Note(text))
+        show()
         self.main.query_one("#log", VerticalScroll).mount_all(widgets)
 
     # -- running the agent ------------------------------------------------------
@@ -503,11 +533,16 @@ class ZeroCodeApp(App):
                 log.exception("could not draw %s", event.type)
 
     async def _mount(self, widget) -> None:
+        """Add something to the conversation; later steps start a new summary line."""
+        self._group = None
         await self.main.query_one("#log", VerticalScroll).mount(widget)
 
-    def _thinking_block(self, text: str) -> tuple[Collapsible, Static]:
-        body = Static(text, markup=False, classes="thinking-body")
-        return Collapsible(body, title="Thinking", collapsed=True, classes="thinking"), body
+    async def _add_step(self, entry) -> None:
+        if self._group is None:
+            group = StepGroup()
+            await self._mount(group)
+            self._group = group
+        await self._group.add(entry)
 
     async def _end_message(self) -> None:
         if self._stream is not None:
@@ -534,31 +569,33 @@ class ZeroCodeApp(App):
             if not self.settings.show_reasoning:
                 return
             if self._thought is None:
-                block, self._thought = self._thinking_block("")
-                await self._mount(block)
+                self._thought = Thought()
+                await self._add_step(self._thought)
             self._thought_text += sanitize(data["text"])
-            self._thought.update(self._thought_text)
+            self._thought.body.update(self._thought_text)
         elif kind == "stream_reset":
-            partial = self._markdown
-            thought = self._thought.parent.parent if self._thought else None
+            partial, thought = self._markdown, self._thought
             await self._end_message()
-            for widget in (partial, thought):
-                if widget is not None:
-                    await widget.remove()
+            if partial is not None:
+                await partial.remove()
+            if thought is not None:
+                await thought.group.discard(thought)
+            shown = self.main.query_one("#log", VerticalScroll).children
+            self._group = shown[-1] if shown and isinstance(shown[-1], StepGroup) else None
         elif kind == "assistant_message":
             await self._end_message()
         elif kind == "tool_start":
             prefix = "↳ " if data.get("subagent") else ""
             if not data.get("subagent"):
-                block = ToolBlock(prefix + data["title"])
+                block = ToolBlock(prefix + data["title"], data["name"])
                 self._tools[data["id"]] = block
-                await self._mount(block)
+                await self._add_step(block)
             self._activity = shorten(data["title"], 30)
         elif kind == "tool_end":
             block = self._tools.pop(data["id"], None)
             if block is None:
-                block = ToolBlock(data["title"])
-                await self._mount(block)
+                block = ToolBlock(data["title"], data["name"])
+                await self._add_step(block)
             block.finish(data["ok"], data["title"], data["output"], data["diff"])
         elif kind == "subagent_step":
             self._activity = shorten(f"{data['agent']}: {data['title']}", 30)

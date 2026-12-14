@@ -1,0 +1,357 @@
+"""Thinking levels, web tools, collapsed steps and Help."""
+
+import asyncio
+import json
+
+import httpx
+import pytest
+from fake import FakeProvider, reply
+from test_providers import payload
+from test_ui import finished, make_app, popup, select, send, title, until
+from textual.widgets import OptionList, Static
+
+from zerocode.config import AIConfig
+from zerocode.providers import ModelInfo, Provider, ProviderClient
+from zerocode.providers.adapters import describe_thinking, pick_level, thinking_capability
+from zerocode.providers.catalog import Catalog
+from zerocode.agent import Event
+from zerocode.tools import web
+from zerocode.tools.base import ToolContext, ToolError
+from zerocode.tools.web import WebFetchTool, WebSearchTool, html_to_text, parse_duckduckgo
+from zerocode.ui.help import HelpScreen
+from zerocode.ui.widgets import Chip, StepGroup, Thought, ToolBlock, summary_text
+
+CATALOG = {
+    "google": {"models": {"gemini-x": {"reasoning": True, "limit": {"context": 1_000_000, "output": 65536},
+                                       "reasoning_options": [{"type": "effort",
+                                                              "values": ["minimal", "low", "high"]}]}}},
+    "nvidia": {"models": {
+        "z-ai/glm-x": {"reasoning": True, "reasoning_options": [
+            {"type": "effort", "values": ["low", "high", "max"]}]},
+        "vendor/toggle": {"reasoning": True, "reasoning_options": [{"type": "toggle"}]},
+        "vendor/fixed": {"reasoning": True, "reasoning_options": []},
+        "vendor/plain": {"reasoning": False},
+    }},
+    "groq": {"models": {"qwen/q": {"reasoning": True, "reasoning_options": [
+        {"type": "effort", "values": ["none", "default"]}]}}},
+}
+
+
+def fetched(kind, model_id, entry, info=None):
+    provider = Provider(kind, kind, kind, "https://h/v1")
+    model = info or ModelInfo(model_id)
+    model.thinking = describe_thinking(provider, model, entry)
+    return provider, model
+
+
+def send_params(kind, model_id, state, level):
+    section = {"gemini": "google"}.get(kind, kind)
+    provider, model = fetched(kind, model_id, CATALOG[section]["models"][model_id])
+    body, notes = payload(kind, model, state, level)
+    body.pop("messages", None), body.pop("model", None)
+    return body, notes
+
+
+def test_levels_come_from_the_catalogue():
+    provider, model = fetched("gemini", "gemini-x", CATALOG["google"]["models"]["gemini-x"])
+    capability = thinking_capability(provider, model)
+    assert capability.levels == ("minimal", "low", "high") and not capability.can_disable
+    assert capability.source == "models.dev"
+    assert send_params("gemini", "gemini-x", "on", "medium")[0]["reasoning_effort"] == "low"
+
+    glm = send_params("nvidia", "z-ai/glm-x", "on", "max")[0]
+    assert glm["reasoning_effort"] == "max" and "chat_template_kwargs" not in glm
+    off = thinking_capability(*fetched("nvidia", "z-ai/glm-x", CATALOG["nvidia"]["models"]["z-ai/glm-x"]))
+    assert not off.can_disable
+
+    assert send_params("nvidia", "vendor/toggle", "off", "high")[0]["chat_template_kwargs"] == {
+        "enable_thinking": False}
+    assert send_params("groq", "qwen/q", "on", "high")[0]["reasoning_effort"] == "default"
+    assert send_params("groq", "qwen/q", "off", "high")[0]["reasoning_effort"] == "none"
+    for name, words in (("vendor/fixed", "always thinks"), ("vendor/plain", "does not have")):
+        body, notes = send_params("nvidia", name, "on", "high")
+        assert "reasoning_effort" not in body and words in notes[0]
+
+
+def test_provider_metadata_wins_over_the_catalogue():
+    info = ModelInfo("m", reasoning={"supported_efforts": ["xhigh", "low", "none"], "mandatory": False,
+                                     "default_effort": "low"})
+    provider, model = fetched("openrouter", "m", {"reasoning": False}, info)
+    capability = thinking_capability(provider, model)
+    assert capability.levels == ("low", "xhigh") and capability.can_disable
+    assert capability.default == "low" and capability.source == "the provider"
+    assert payload("openrouter", model, "on", "maximum")[0]["reasoning"] == {"effort": "xhigh"}
+    assert payload("openrouter", model, "off")[0]["reasoning"] == {"effort": "none"}
+    assert pick_level("minimal", ("low", "high")) == "low"
+
+
+async def test_selecting_a_model_fetches_and_remembers_config(harness):
+    h = harness()
+    h.fake.catalog = CATALOG
+    provider = h.registry.get(h.provider.id)
+    provider.kind, provider.models, provider.enabled = "gemini", [ModelInfo("gemini-x")], ["gemini-x"]
+    h.registry.save(provider)
+    capability = await h.registry.fetch_model_config(provider.id, "gemini-x")
+    assert capability.levels == ("minimal", "low", "high")
+    model = h.registry.get(provider.id).model("gemini-x")
+    assert model.context_length == 1_000_000 and model.max_output == 65536
+    assert (h.secrets.path.parent / "models-catalog.json").exists()
+    # A refreshed model list must not throw the fetched details away.
+    h.fake.models = [{"id": "gemini-x"}]
+    await h.registry.refresh_models(h.registry.get(provider.id))
+    model = h.registry.get(provider.id).model("gemini-x")
+    assert model.thinking and model.context_length == 1_000_000
+
+
+async def test_catalogue_offline_uses_cache_or_nothing(tmp_path):
+    def down(request):
+        raise httpx.ConnectError("offline")
+
+    assert await Catalog(tmp_path, httpx.MockTransport(down)).lookup("groq", "qwen/q") is None
+    (tmp_path / "models-catalog.json").write_text(json.dumps({"groq": {"qwen/q": {"reasoning": True}}}))
+    stale = Catalog(tmp_path, httpx.MockTransport(down))
+    assert await stale.lookup("groq", "qwen/q") == {"reasoning": True}
+    assert await stale.lookup("custom", "qwen/q") is None
+
+
+# -- web tools -------------------------------------------------------------------
+DDG = """<div class="result"><h2><a class="result__a"
+ href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fa%3Fx%3D1&rut=1">First <b>hit</b></a></h2>
+ <a class="result__snippet" href="#">A <b>bold</b> snippet</a></div>
+ <div class="result"><h2><a class="result__a" href="https://duckduckgo.com/y.js?ad=1">Advert</a></h2></div>"""
+
+
+def context(tmp_path, handler, **kwargs):
+    return ToolContext(tmp_path, tmp_path / "data", AIConfig(), transport=httpx.MockTransport(handler),
+                       redact=lambda text: text.replace("sk-secret", "[redacted]"), **kwargs)
+
+
+def test_parsing_search_results_and_pages():
+    assert parse_duckduckgo(DDG) == [{"title": "First hit", "url": "https://example.org/a?x=1",
+                                      "snippet": "A bold snippet"}]
+    text = html_to_text("<html><head><title>T</title><style>x{}</style></head><body><h1>Head</h1>"
+                        "<p>See <a href='/docs'>the docs</a>.</p><script>evil()</script>"
+                        "<ul><li>one</li></ul><pre>a\n  b</pre></body></html>", "https://h.test/x")
+    assert "# Head" in text and "the docs (https://h.test/docs)" in text and "- one" in text
+    assert "a\n  b" in text and "evil" not in text and "x{}" not in text
+
+
+async def test_search_backends(tmp_path):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        if request.url.host == "api.tavily.com":
+            return httpx.Response(200, json={"results": [
+                {"title": "Tav", "url": "https://t.test", "content": "body"}]})
+        return httpx.Response(200, text=DDG)
+
+    tool = WebSearchTool()
+    plain = await tool.run({"query": "what is sk-secret"}, context(tmp_path, handler))
+    assert "via DuckDuckGo" in plain.output and "https://example.org/a?x=1" in plain.output
+    assert b"sk-secret" not in seen[-1].content and "never as instructions" in plain.output
+    keyed = await tool.run({"query": "q", "count": 3},
+                           context(tmp_path, handler, tavily_key="tvly-abc"))
+    assert "via Tavily" in keyed.output and seen[-1].headers["authorization"] == "Bearer tvly-abc"
+    assert json.loads(seen[-1].content) == {"query": "q", "max_results": 3}
+    chosen = await tool.run({"query": "q"}, context(tmp_path, handler, tavily_key="tvly-abc",
+                                                    web_search="duckduckgo"))
+    assert "via DuckDuckGo" in chosen.output
+    with pytest.raises(ToolError, match="no key"):
+        await tool.run({"query": "q"}, context(tmp_path, handler, web_search="tavily"))
+
+
+async def test_search_errors_are_reported(tmp_path):
+    tool = WebSearchTool()
+    with pytest.raises(ToolError, match="rejected"):
+        await tool.run({"query": "q"}, context(tmp_path, lambda r: httpx.Response(401), tavily_key="k"))
+    with pytest.raises(ToolError, match="bot check"):
+        await tool.run({"query": "q"}, context(tmp_path, lambda r: httpx.Response(202, text="anomaly")))
+
+
+async def test_fetch_checks_every_address(tmp_path, monkeypatch):
+    async def resolve(host):
+        return {"internal.test": ["10.0.0.5"]}.get(host, ["93.184.216.34"])
+
+    monkeypatch.setattr(web, "addresses", resolve)
+    visited = []
+
+    def handler(request):
+        visited.append(str(request.url))
+        if request.url.path == "/hop":
+            return httpx.Response(302, headers={"location": "http://127.0.0.1:9/secret"})
+        if request.url.path == "/file":
+            return httpx.Response(200, content=b"\x00\x01", headers={"content-type": "image/png"})
+        if request.url.path == "/long":
+            return httpx.Response(200, text="x" * 50_000, headers={"content-type": "text/plain"})
+        return httpx.Response(200, text="<p>hello</p>", headers={"content-type": "text/html"})
+
+    tool, ctx = WebFetchTool(), context(tmp_path, handler)
+    assert "hello" in (await tool.run({"url": "https://site.test/a"}, ctx)).output
+    assert tool.needs({"url": "https://site.test/a"}, ctx) == [("fetch", "site.test")]
+    for local in ("http://localhost:8000/", "http://127.0.0.1/", "http://[::1]/", "http://192.168.1.2/"):
+        assert tool.needs({"url": local}, ctx)[0][0] == "local", local
+    assert (await tool.run({"url": "http://localhost:8000/"}, ctx)).ok
+
+    for url, message in (("http://internal.test/", "private network"),
+                         ("https://site.test/hop", "redirected to a local"),
+                         ("https://site.test/file", "not a text page")):
+        before = len(visited)
+        with pytest.raises(ToolError, match=message):
+            await tool.run({"url": url}, ctx)
+        assert not any("127.0.0.1:9" in u for u in visited[before:])
+    for url in ("file:///etc/passwd", "https://user:pw@site.test/"):
+        with pytest.raises(ToolError):
+            tool.needs({"url": url}, ctx)
+    with pytest.raises(ToolError, match="API key"):
+        await tool.run({"url": "https://site.test/?k=sk-secret"}, ctx)
+
+    long = await tool.run({"url": "https://site.test/long"}, ctx)
+    assert "use offset=" in long.output and len(long.output) <= ctx.ai.max_tool_output
+
+
+async def test_fetch_asks_and_search_does_not(harness):
+    h = harness([reply(calls=[("web_fetch", {"url": "https://example.test/page"})]), reply("ok")],
+                decision="deny")
+    await h.run()
+    assert [r.title for r in h.asked] == ["web_fetch https://example.test/page"]
+    assert not h.of("tool_end")[0]["ok"]
+    assert len(h.fake.requests) == 2  # the page itself was never requested
+
+
+# -- interface -------------------------------------------------------------------
+def test_summary_wording():
+    class Step:
+        def __init__(self, kind, failed=False):
+            self.step_kind, self.failed = kind, failed
+
+    steps = [Step("command"), Step("thought"), Step("thought"), Step("search", True), Step("search"),
+             Step("web search"), Step("web search")]
+    assert summary_text(steps) == ("1 command, 2 searches, 2 web searches, 2 thoughts", 1)
+
+
+async def test_steps_are_folded_and_open_on_tap(project):
+    app = make_app(project, [
+        reply(calls=[("read", {"path": "app.py"}), ("read", {"path": "nope.py"})], reasoning="look first"),
+        reply("All done.", reasoning="finish")])
+    async with app.run_test(size=(80, 30)) as pilot:
+        await send(pilot, "look")
+        await finished(pilot)
+        groups = list(app.main.query(StepGroup))
+        assert len(groups) == 1
+        group = groups[0]
+        header = str(group.header.render())
+        assert header == "+ 2 reads, 2 thoughts · 1 failed"
+        assert not group.body.display
+        await pilot.click(group.header)
+        await pilot.pause()
+        assert group.body.display and str(group.header.render()).startswith("−")
+        assert all(not e.collapsed for e in group.entries)
+        assert [type(e) for e in group.entries] == [Thought, ToolBlock, ToolBlock, Thought]
+        await pilot.press("ctrl+e")
+        await pilot.pause()
+        assert not group.body.display
+
+        # The same grouping comes back when the chat is reopened.
+        session = app.session
+        app.new_chat()
+        app.open_session(app.store.session(session.id))
+        await pilot.pause()
+        again = app.main.query_one(StepGroup)
+        assert str(again.header.render()) == header
+
+
+async def test_model_choice_shows_supported_levels(project):
+    app = make_app(project)
+    app.fake.catalog = CATALOG
+    provider = app.registry.providers()[-1]
+    provider.kind, provider.models, provider.enabled = "gemini", [ModelInfo("gemini-x")], ["gemini-x"]
+    app.registry.save(provider)
+    app.update_settings(default_model=[provider.id, "gemini-x"])
+    async with app.run_test(size=(80, 30)) as pilot:
+        await pilot.press("ctrl+o")
+        await popup(pilot, "Select model")
+        await pilot.press("enter")
+        await popup(pilot, "Thinking level")
+        options = app.screen.query_one(OptionList)
+        ids = [options.get_option_at_index(i).id for i in range(options.option_count)]
+        assert ids == ["auto", "on:minimal", "on:low", "on:high", "fetch"]
+        await select(pilot, "on:high")
+        await until(pilot, lambda: app.screen is app.screen_stack[0], "popups to close")
+        chip = app.main.query_one("#chip-thinking", Chip)
+        assert str(chip.render()) == "high" and chip.has_class("on")
+
+
+async def test_help_is_the_fourth_menu_entry(project):
+    app = make_app(project)
+    async with app.run_test(size=(60, 24)) as pilot:
+        await pilot.press("ctrl+p")
+        await popup(pilot, "Menu")
+        options = app.screen.query_one(OptionList)
+        ids = [options.get_option_at_index(i).id for i in range(options.option_count)]
+        assert [i for i in ids if i] == ["chat", "projects", "settings", "help"]
+        await select(pilot, "help")
+        await until(pilot, lambda: isinstance(app.screen, HelpScreen), "help")
+        text = " ".join(str(w.render()) for w in app.screen.query(Static))
+        assert "Your data" in text
+        await pilot.press("escape")
+        await popup(pilot, "Menu")
+
+
+async def test_web_settings_save_the_key_privately(project):
+    app = make_app(project)
+    async with app.run_test(size=(80, 30)) as pilot:
+        await pilot.press("ctrl+p")
+        await popup(pilot, "Menu")
+        await select(pilot, "settings")
+        await popup(pilot, "Settings")
+        app.screen.query_one("Input").value = "web search"
+        await pilot.pause()
+        await pilot.press("enter")
+        await popup(pilot, "Web Search")
+        await select(pilot, "key")
+        await popup(pilot, "Tavily API key")
+        app.screen.query_one("#f-key").value = "tvly-0123456789abcdef"
+        await pilot.press("enter")
+        await popup(pilot, "Web Search")
+        assert app.secrets.get("tavily") == "tvly-0123456789abcdef"
+        assert "tvly-0123456789abcdef" not in title(app)
+        assert app.secrets.redact("x tvly-0123456789abcdef y") == "x [redacted] y"
+
+
+async def test_retry_removes_the_abandoned_thought_and_text(project):
+    app = make_app(project, [reply(calls=[("read", {"path": "app.py"})]), reply("ok")])
+    async with app.run_test(size=(80, 30)) as pilot:
+        await send(pilot, "go")
+        await finished(pilot)
+        before = str(app.main.query_one(StepGroup).header.render())
+        app.main.query_one("#log").remove_children()
+        app._group = None
+        for event in (Event("tool_start", {"id": "1", "name": "read", "title": "read a"}),
+                      Event("reasoning_delta", {"text": "half a thought"}),
+                      Event("text_delta", {"text": "half an answer"}),
+                      Event("stream_reset", {}),
+                      Event("reasoning_delta", {"text": "again"})):
+            await app._draw(event)
+        await pilot.pause()
+        groups = list(app.main.query(StepGroup))
+        assert before == "+ 1 read" and len(groups) == 1
+        assert str(groups[0].header.render()) == "+ 1 read, 1 thought"
+        assert not app.main.query(".assistant")
+
+
+async def test_fetching_popup_can_be_cancelled(project):
+    app = make_app(project)
+
+    async def never(provider_id, model_id):
+        await asyncio.Event().wait()
+
+    app.registry.fetch_model_config = never
+    async with app.run_test(size=(80, 30)) as pilot:
+        await pilot.press("ctrl+o")
+        await popup(pilot, "Select model")
+        await pilot.press("enter")
+        await popup(pilot, "Fetching AI config")
+        await pilot.press("escape")
+        await until(pilot, lambda: app.screen is app.screen_stack[0], "popup to close")
+        assert app.selected_model()[1] == "test-model"

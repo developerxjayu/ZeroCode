@@ -25,6 +25,7 @@ class ModelInfo:
     max_output: int = 0
     supported_parameters: list = field(default_factory=list)
     reasoning: dict | None = None
+    thinking: dict | None = None  # fetched when the model is selected
 
     def to_dict(self) -> dict:
         return asdict(self)
