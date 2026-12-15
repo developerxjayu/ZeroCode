@@ -78,6 +78,8 @@ def transcript(summary: str, chat: list[Message], max_chars: int) -> str:
             parts.append(f"TOOL RESULT ({data.get('name', '')}): {data.get('content', '')[:1500]}")
             continue
         text = (data.get("content") or "")[:4000]
+        for item in data.get("attachments") or []:
+            text += f"\n[attached {item.get('path')}]"
         for call in data.get("tool_calls") or []:
             text += f"\n[called {call['name']} {call['arguments'][:600]}]"
         parts.append(f"{data['role'].upper()}: {text}")

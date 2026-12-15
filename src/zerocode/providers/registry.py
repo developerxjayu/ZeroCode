@@ -5,9 +5,14 @@ from __future__ import annotations
 from ..secrets import Secrets
 from ..storage import Session, Store, new_id
 from .adapters import Thinking, describe_thinking, thinking_capability
-from .base import PRESETS, THINKING_STYLES, ModelInfo, Provider, ProviderError, validate_base_url
+from .base import (PRESETS, THINKING_STYLES, ModelInfo, Provider, ProviderError, input_kinds,
+                   validate_base_url)
 from .catalog import Catalog
 from .client import ProviderClient
+
+
+# Errors that another key may avoid, and how long (seconds) to rest the failing one.
+KEY_ERRORS = {"rate_limit": 60.0, "credits": 3600.0, "auth": 3600.0}
 
 
 class ModelUnavailable(Exception):
@@ -50,9 +55,14 @@ class Registry:
                 and not (key or "").strip()):
             raise ProviderError(
                 "invalid", "Enter the key again when changing the address, so it isn't sent elsewhere by mistake.")
+        moved = stored is not None and url != stored.base_url
         provider.base_url = url
         if key is not None and key.strip():
-            self.secrets.set(provider.id, key)
+            # A new address gets only the key just typed; extra keys stay with the old one.
+            if moved:
+                self.secrets.set(provider.id, key)
+            else:
+                self.secrets.replace_first(provider.id, key)
         if provider.kind != "custom" and not self.secrets.get(provider.id):
             raise ProviderError("invalid", "An API key is required.")
         self.save(provider)
@@ -71,9 +81,29 @@ class Registry:
                             thinking_style=thinking_style)
         return self.configure(provider, key, provider.base_url)
 
+    async def with_key(self, provider_id: str, operation, on_rotate=None):
+        """Run ``operation(key)``, moving to another saved key when one hits a limit."""
+        tried: set[str] = set()
+        while True:
+            key = self.secrets.get(provider_id)
+            try:
+                return await operation(key)
+            except ProviderError as error:
+                rest = KEY_ERRORS.get(error.kind)
+                if rest is None:
+                    raise
+                tried.add(key)
+                wait = error.retry_after if error.kind == "rate_limit" and error.retry_after else rest
+                following = self.secrets.rotate(provider_id, key, wait)
+                if following is None or following in tried:
+                    raise
+                if on_rotate:
+                    on_rotate(key, following, error)
+
     async def refresh_models(self, provider: Provider, timeout: float = 30) -> list[ModelInfo]:
         """Fetch the model list, keeping manual entries and enabled choices."""
-        models = await self.client.list_models(provider, self.secrets.get(provider.id), timeout)
+        models = await self.with_key(
+            provider.id, lambda key: self.client.list_models(provider, key, timeout))
         if not models:
             raise ProviderError("invalid", "The provider returned no models. You can add a model ID by hand.")
         current = self.get(provider.id) or provider
@@ -83,6 +113,7 @@ class Registry:
             old = current.model(model.id)
             if old and old is not model:
                 model.thinking = old.thinking
+                model.inputs = model.inputs if model.inputs is not None else old.inputs
                 model.context_length = model.context_length or old.context_length
                 model.max_output = model.max_output or old.max_output
         current.models = models
@@ -99,7 +130,8 @@ class Registry:
         live = None
         if provider.kind == "openrouter":  # its model list is detailed and current
             try:
-                listed = await self.client.list_models(provider, self.secrets.get(provider_id), 15)
+                listed = await self.with_key(
+                    provider_id, lambda key: self.client.list_models(provider, key, 15))
                 live = next((m for m in listed if m.id == model_id), None)
             except ProviderError:
                 pass
@@ -117,6 +149,10 @@ class Registry:
         limit = (entry or {}).get("limit") or {}
         model.context_length = model.context_length or int(limit.get("context") or 0)
         model.max_output = model.max_output or int(limit.get("output") or 0)
+        listed_inputs = ((entry or {}).get("modalities") or {}).get("input")
+        inputs = (live.inputs if live else None) or input_kinds(listed_inputs)
+        if inputs:
+            model.inputs = inputs
         found = describe_thinking(provider, model, entry)
         if found is not None:
             model.thinking = found  # otherwise keep what an earlier fetch learned

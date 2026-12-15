@@ -26,7 +26,7 @@ def check(name, ok, detail=""):
 async def main():
     folder = Path(tempfile.mkdtemp())
     data = await Catalog(folder).load()
-    check("models.dev download", bool(data), f"({(folder / 'models-catalog.json').stat().st_size if data else 0} bytes kept)")
+    check("models.dev download", bool(data), f"({(folder / 'models-catalog-v2.json').stat().st_size if data else 0} bytes kept)")
     for kind, section in SECTIONS.items():
         provider = Provider(kind, kind, kind, "https://h/v1")
         found = [describe_thinking(provider, ModelInfo(i), e) for i, e in data.get(section, {}).items()]

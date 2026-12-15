@@ -14,32 +14,41 @@ from textual.content import Content
 from textual.screen import Screen
 from textual.widgets import Markdown, Static, TextArea
 
-from .. import config
+from .. import attachments, config, reset
 from ..agent import Agent, Event, PermissionRequest
+from ..agent.prompts import CONTINUE
 from ..paths import data_dir
-from ..providers import ModelUnavailable, ProviderClient, Registry
+from ..providers import ModelUnavailable, ProviderClient, ProviderError, Registry
 from ..providers.adapters import pick_level, thinking_capability
+from ..providers.base import sees_images
 from ..secrets import Secrets
 from ..storage import Project, Session, StorageError, Store
 from . import menus
 from .editor import EditorScreen
 from .text import count, sanitize, shorten
-from .widgets import (Chip, Composer, Note, StepGroup, Thought, ToolBlock, UserMessage,
+from .widgets import (ChatLog, Chip, Composer, Note, StepGroup, Thought, ToolBlock, UserMessage,
                       changes_text, logo)
 
 log = logging.getLogger("zerocode")
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 MAX_RENDERED = 200
+MAX_ATTACHED = 4
+# How a run can end with work left to do.
+RESUMABLE = ("cancelled", "error", "max_steps", "running")
 
 
 class MainScreen(Screen):
     def compose(self) -> ComposeResult:
         yield Static(id="top-space")
         yield Static(logo(), id="logo")
-        yield VerticalScroll(id="log")
+        yield ChatLog()
         with Vertical(id="home-wrap"):
             with Vertical(id="composer-box"):
-                yield Composer(id="composer")
+                yield Chip("", id="attached", markup=False)
+                with Horizontal(id="input-row"):
+                    yield Chip("+", id="attach", markup=False)
+                    yield Composer(id="composer")
+                    yield Chip("▶ Continue", id="continue", markup=False)
                 with Horizontal(id="chips"):
                     yield Chip("", id="chip-mode", markup=False)
                     yield Static(" · ", classes="sep")
@@ -76,6 +85,8 @@ class ZeroCodeApp(App):
         Binding("ctrl+t", "thinking", "Thinking", priority=True),
         Binding("ctrl+n", "new_chat", "New chat", priority=True),
         Binding("ctrl+e", "steps", "Show steps", priority=True),
+        Binding("ctrl+r", "continue", "Continue", priority=True),
+        Binding("ctrl+g", "attach", "Attach", priority=True),
         Binding("ctrl+c", "stop_or_quit", "Stop", priority=True),
     ]
 
@@ -108,6 +119,10 @@ class ZeroCodeApp(App):
         self._thought_text = ""
         self._group: StepGroup | None = None
         self._tools: dict[str, ToolBlock] = {}
+        self._retry_note: Note | None = None
+        self.pending: list[dict] = []  # attachments for the next message
+        self.resumable = False
+        self._looked_up: set = set()  # models whose inputs were asked for
 
     def get_default_screen(self) -> Screen:
         return MainScreen()
@@ -186,12 +201,14 @@ class ZeroCodeApp(App):
                 session.level or self.settings.thinking_level)
 
     def set_mode(self, mode: str) -> None:
+        leaving_goal = self.mode == "goal" and mode != "goal"
         self.mode = mode
         if self.session:
             self.session.mode = mode
             self.store.save_session(self.session)
         if self.running:
-            self.notify(f"{mode.title()} applies from your next message.", markup=False)
+            self.notify("Approvals are back on now. The rest applies from your next message."
+                        if leaving_goal else f"{mode.title()} applies from your next message.", markup=False)
         self.refresh_composer()
 
     def set_model(self, provider_id: str, model_id: str) -> None:
@@ -222,6 +239,8 @@ class ZeroCodeApp(App):
         chip = main.query_one("#chip-mode", Chip)
         chip.update(self.mode.title())
         chip.set_class(self.mode == "ask", "ask")
+        chip.set_class(self.mode == "goal", "goal")
+        main.query_one("#composer-box").set_class(self.mode == "goal", "goal")
         pair = self.selected_model()
         provider = self.registry.get(pair[0]) if pair else None
         model_text = pair[1] if pair else "Select model"
@@ -246,7 +265,27 @@ class ZeroCodeApp(App):
         chip.set_class(state == "on", "on")
         key = "ctrl+home" if self.settings.menu_key == "ctrl+home" else "ctrl+p"
         main.query_one("#menu-hint", Chip).update(f"{key} menu")
+        main.query_one("#attach", Chip).display = bool(model and sees_images(model))
+        main.query_one("#continue", Chip).display = self.can_continue()
+        shown = main.query_one("#attached", Chip)
+        shown.display = bool(self.pending)
+        shown.update(sanitize(" ".join(
+            f"📎 {f['name']} ({attachments.describe_size(f['size'])})" for f in self.pending)))
+        if model and model.inputs is None and provider.kind != "custom" and pair not in self._looked_up:
+            self._looked_up.add(pair)  # chosen before images were detected: ask once
+            self.run_worker(self._learn_inputs(*pair), group="lookup", exit_on_error=False)
         self._refresh_status()
+
+    async def _learn_inputs(self, provider_id: str, model_id: str) -> None:
+        try:
+            await self.registry.fetch_model_config(provider_id, model_id)
+        except (ProviderError, StorageError, OSError) as error:
+            log.info("could not look up %s: %s", model_id, error)
+            return
+        self.refresh_composer()
+
+    def can_continue(self) -> bool:
+        return self.resumable and not self.running and self.session is not None
 
     def _refresh_status(self) -> None:
         main = self.main
@@ -282,7 +321,7 @@ class ZeroCodeApp(App):
 
     # -- actions -------------------------------------------------------------
     def check_action(self, action: str, parameters: tuple) -> bool | None:
-        if action in ("menu", "menu_home", "model", "thinking", "new_chat", "steps"):
+        if action in ("menu", "menu_home", "model", "thinking", "new_chat", "steps", "continue", "attach"):
             return self.screen is self.screen_stack[0]
         if action == "stop_or_quit":
             return not isinstance(self.screen, EditorScreen)  # ctrl+c copies there
@@ -323,6 +362,20 @@ class ZeroCodeApp(App):
     def action_new_chat(self) -> None:
         self.new_chat(self.project)
 
+    def action_continue(self) -> None:
+        if self.can_continue() and self._model_ready(self.session):
+            self._start(self.session, CONTINUE, [], "▶ Continue")
+
+    def action_attach(self) -> None:
+        if self.main.query_one("#attach", Chip).display or self.pending:
+            self.flow(menus.attach_menu(self))
+        else:
+            self.notify("The selected model is not known to accept images.", markup=False)
+
+    def add_attachment(self, item: dict) -> None:
+        self.pending.append(item)
+        self.refresh_composer()
+
     def action_stop_or_quit(self) -> None:
         if self.running:
             self.stop_agent()
@@ -342,6 +395,10 @@ class ZeroCodeApp(App):
             self.action_menu()
         elif message.chip_id == "status" and self.running:
             self.stop_agent()
+        elif message.chip_id == "continue":
+            self.action_continue()
+        elif message.chip_id in ("attach", "attached"):
+            self.action_attach()
 
     def on_composer_cycle_mode(self) -> None:
         self.set_mode("ask" if self.mode == "build" else "build")
@@ -371,6 +428,7 @@ class ZeroCodeApp(App):
         if not self.may_change_session():
             return False
         self.session, self.project = None, project
+        self.pending, self.resumable = [], False
         self.mode = self.settings.default_mode
         self._draft_model = self._draft_thinking = None
         self._reset_view()
@@ -385,6 +443,13 @@ class ZeroCodeApp(App):
             return False
         if not Path(session.workdir).is_dir():
             self.warn(f"The project folder is missing: {session.workdir}")
+        # Removing every approval is never carried over silently from earlier.
+        left_goal = session.mode == "goal" and not (self.session and self.session.id == session.id)
+        if left_goal:
+            session.mode = "build"
+            self.store.save_session(session)
+        self.pending = []
+        self.resumable = session.meta.get("status") in RESUMABLE
         self.session = session
         self.project = self.store.project(session.project_id)
         self.mode = session.mode
@@ -393,6 +458,10 @@ class ZeroCodeApp(App):
         self._steps = (session.meta.get("steps", 0), self.settings.ai.max_steps)
         self._show_chat()
         self._render_history(session)
+        if left_goal:
+            self.main.query_one(ChatLog).flow.mount(Note(
+                "This chat was in Goal mode and reopened in Build. Choose Goal again to continue "
+                "without approvals.", "warn"))
         self.refresh_composer()
         if session.provider_id:
             try:
@@ -413,15 +482,16 @@ class ZeroCodeApp(App):
 
     def provider_removed(self, provider_id: str) -> None:
         if self.session and self.session.provider_id == provider_id:
-            self.session = self.store.session(self.session.id)
+            # Changed in place: a running agent holds this same object.
+            self.session.provider_id = self.session.model_id = None
         if self._draft_model and self._draft_model[0] == provider_id:
             self._draft_model = None
         self.settings = self.store.load_settings()
         self.refresh_composer()
 
     def _reset_view(self) -> None:
-        self.main.query_one("#log", VerticalScroll).remove_children()
-        self._stream = self._markdown = self._thought = self._group = None
+        self.main.query_one(ChatLog).clear()
+        self._stream = self._markdown = self._thought = self._group = self._retry_note = None
         self._tools = {}
         self._steps = (0, self.settings.ai.max_steps)
         self._outcome = ""
@@ -429,7 +499,7 @@ class ZeroCodeApp(App):
     def _show_chat(self) -> None:
         self.main.remove_class("home")
         self.main.add_class("chat")
-        self.main.query_one("#log", VerticalScroll).anchor()
+        self.main.query_one(ChatLog).anchor()
 
     def _render_history(self, session: Session) -> None:
         messages = self.store.messages(session.id)
@@ -446,7 +516,8 @@ class ZeroCodeApp(App):
         for message in messages[-MAX_RENDERED:]:
             data = message.data
             if message.kind == "user" and not data.get("hidden"):
-                show(UserMessage(data["content"]))
+                show(UserMessage(data.get("display") or data["content"],
+                                 [f["name"] for f in data.get("attachments") or []]))
             elif message.kind == "assistant":
                 if data.get("reasoning") and self.settings.show_reasoning:
                     steps.append(Thought(sanitize(data["reasoning"])))
@@ -464,19 +535,17 @@ class ZeroCodeApp(App):
                 if text:
                     show(Note(text))
         show()
-        self.main.query_one("#log", VerticalScroll).mount_all(widgets)
+        self.main.query_one(ChatLog).flow.mount_all(widgets)
 
     # -- running the agent ------------------------------------------------------
     def on_composer_submitted(self, message: Composer.Submitted) -> None:
+        if not message.text and not self.pending:
+            return
         if self.running:
             self.warn("Still working. Press esc twice to stop first.")
             return
         session = self.session or self.draft_session()
-        try:
-            self.registry.resolve(session)
-        except ModelUnavailable as error:
-            self.warn(str(error))  # the typed text stays in the composer
-            self.action_model()
+        if not self._model_ready(session):
             return
         try:
             if self.session is None:
@@ -489,15 +558,44 @@ class ZeroCodeApp(App):
         except StorageError as error:
             self.warn(str(error))
             return
+        files, self.pending = self.pending, []
         self.main.query_one(Composer).clear()
+        self._start(session, message.text or "See the attached file.", files)
+
+    def _model_ready(self, session: Session) -> bool:
+        try:
+            self.registry.resolve(session)
+        except ModelUnavailable as error:
+            self.warn(str(error))  # the typed text stays in the composer
+            self.action_model()
+            return False
+        return True
+
+    def _start(self, session: Session, text: str, files: list, display: str | None = None) -> None:
         self._show_chat()
         self.running = True
         self._outcome, self._activity = "", "Thinking"
         self._stop_armed = 0
-        self._steps = (0, self.store.load_settings().ai.max_steps)
+        limit = 0 if session.mode == "goal" else self.store.load_settings().ai.max_steps
+        self._steps = (0, limit)
         self.refresh_composer()
         self._worker = self.run_worker(
-            self.agent.run(session, message.text), group="agent", exit_on_error=False)
+            self.agent.run(session, text, files, display), group="agent", exit_on_error=False)
+
+    def hard_reset(self) -> bool:
+        if not self.may_change_session():
+            return False
+        try:
+            reset.hard_reset(self.registry)
+        except (StorageError, OSError) as error:
+            self.warn(f"The reset did not finish: {error}")
+            return False
+        self.agent.grants.clear()
+        self._looked_up.clear()
+        self.settings = self.store.load_settings()
+        self.new_chat(None)
+        self.notify("ZeroCode has been reset.", markup=False)
+        return True
 
     async def _approve(self, request: PermissionRequest) -> str:
         future = asyncio.get_running_loop().create_future()
@@ -535,7 +633,7 @@ class ZeroCodeApp(App):
     async def _mount(self, widget) -> None:
         """Add something to the conversation; later steps start a new summary line."""
         self._group = None
-        await self.main.query_one("#log", VerticalScroll).mount(widget)
+        await self.main.query_one(ChatLog).add(widget)
 
     async def _add_step(self, entry) -> None:
         if self._group is None:
@@ -553,7 +651,10 @@ class ZeroCodeApp(App):
     async def _draw(self, event: Event) -> None:
         data, kind = event.data, event.type
         if kind == "user_message":
-            await self._mount(UserMessage(data["text"]))
+            sent = UserMessage(data["text"], data.get("files"))
+            await self._mount(sent)
+            if not data.get("continued"):  # Continue keeps the earlier work in view
+                self.main.query_one(ChatLog).start_turn(sent)
         elif kind == "step":
             await self._end_message()
             self._steps = (data["step"], data["limit"])
@@ -580,7 +681,7 @@ class ZeroCodeApp(App):
                 await partial.remove()
             if thought is not None:
                 await thought.group.discard(thought)
-            shown = self.main.query_one("#log", VerticalScroll).children
+            shown = self.main.query_one(ChatLog).flow.children
             self._group = shown[-1] if shown and isinstance(shown[-1], StepGroup) else None
         elif kind == "assistant_message":
             await self._end_message()
@@ -600,8 +701,14 @@ class ZeroCodeApp(App):
         elif kind == "subagent_step":
             self._activity = shorten(f"{data['agent']}: {data['title']}", 30)
         elif kind == "retry":
-            await self._mount(Note(f"Retry {data['attempt']}/{data['limit']} in {data['delay']:g}s: "
-                                   f"{data['text']}", "warn"))
+            text = (f"Retry {data['attempt']}/{data['limit'] or '∞'} in {data['delay']:g}s: "
+                    f"{data['text']}")
+            shown = self.main.query_one(ChatLog).flow.children
+            if self._retry_note is not None and shown and shown[-1] is self._retry_note:
+                self._retry_note.update(sanitize(text))  # one line, however long it keeps trying
+            else:
+                self._retry_note = Note(text, "warn")
+                await self._mount(self._retry_note)
             self._activity = "Retrying"
         elif kind == "compaction":
             if data["state"] == "start":
@@ -626,6 +733,7 @@ class ZeroCodeApp(App):
             if text:
                 await self._mount(Note(text))
             self.running = False
+            self.resumable = data["status"] in RESUMABLE and data.get("resumable", True)
             self._outcome = {"done": "✓ Finished", "error": "✗ Failed", "cancelled": "■ Stopped",
                              "max_steps": "■ Step limit"}[data["status"]]
             self.refresh_composer()

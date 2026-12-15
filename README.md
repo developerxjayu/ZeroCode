@@ -34,6 +34,8 @@ Until this branch is merged, clone with `-b feature/zerocode-agent`.
 | Enter | Send |
 | Ctrl+J | New line |
 | Tab | Switch Build / Ask |
+| Ctrl+R | Continue after a stop |
+| Ctrl+G | Attach a file |
 | Ctrl+P, or Ctrl+Home | Menu |
 | Ctrl+O | Choose model |
 | Ctrl+T | Thinking level |
@@ -85,8 +87,29 @@ Open the menu and choose **Help** for keys, tools, commands and current permissi
 - **Build** can `read`, `write`, `edit`, `patch`, `shell`, `glob`, `grep`, `list`, `delegate`,
   `web_search` and `web_fetch`.
 - **Ask** is read-only: everything except `write`, `edit`, `patch` and `shell`. Enforced by the app.
+- **Goal** has Build's tools but never asks for approval, retries without limit and has no step
+  limit: it works until the goal is done or you stop it (Esc Esc). Tap the mode name to choose
+  it (Tab skips it), after a warning. It is never a default, and a chat reopened later is back
+  in Build. Permissions set to *Deny* still apply, and the agent still cannot open ZeroCode's
+  own data (your keys). Switching away from Goal brings approvals and limits back at once.
+  Goal can delete anything your Termux user can: use it in projects you have backed up.
+- The model is told its mode on every message (`[Mode: …]`), so it knows after you switch.
 - `delegate` starts read-only *explore* or *plan* subagents (no web access).
 - `AGENTS.md` in your project (and `~/.zerocode/AGENTS.md`) is added to the instructions.
+
+## Continue, files and keys
+
+- **▶ Continue** appears beside the input only when a run ended early: you stopped it, retries
+  ran out or the step limit was reached. Tap it (or Ctrl+R) to carry on, or type instead.
+- **+** appears for models that accept images (from the provider's model list or the models.dev
+  catalogue; if neither says, a name-based guess). *Choose from phone* uses `termux-storage-get`
+  (`pkg install termux-api` and the Termux:API app); *Enter a file path* works without them.
+  Files are copied to the project's `attachments/` folder. Images (and PDFs on OpenRouter) are
+  sent to the model, small text files are quoted, others are only named. Not tested on a phone.
+- **Several API keys:** *Settings → API Providers → provider → API Keys*. When a key hits a rate
+  limit, runs out of credit or is rejected, the next one is used and the first rests.
+- **Hard reset** (*Settings*) erases chats, settings, providers, keys and the project list, after
+  confirmation. Project folders are never touched.
 
 ## Permissions
 

@@ -6,7 +6,7 @@ from rich.syntax import Syntax
 from rich.text import Text
 from textual import events
 from textual.binding import Binding
-from textual.containers import Vertical
+from textual.containers import Vertical, VerticalScroll
 from textual.content import Content
 from textual.message import Message
 from textual.widgets import Collapsible, Static, TextArea
@@ -53,9 +53,8 @@ class Composer(TextArea):
         if key in ("enter", "ctrl+j", "shift+enter", "escape", "tab"):
             event.stop()
             event.prevent_default()
-        if key == "enter":
-            if self.text.strip():
-                self.post_message(self.Submitted(self.text.strip()))
+        if key == "enter":  # the app decides whether there is anything to send
+            self.post_message(self.Submitted(self.text.strip()))
         elif key in ("ctrl+j", "shift+enter"):
             self.insert("\n")
         elif key == "escape":
@@ -80,8 +79,66 @@ class Chip(Static):
 
 
 class UserMessage(Static):
-    def __init__(self, text: str):
-        super().__init__(sanitize(text), markup=False, classes="user-message")
+    def __init__(self, text: str, files: list | None = None):
+        lines = [text] + [f"📎 {name}" for name in files or []]
+        super().__init__(sanitize("\n".join(lines)), markup=False, classes="user-message")
+
+
+class Flow(Vertical):
+    """The conversation, never shorter than the view.
+
+    That keeps a short chat at the top of the screen. While ``turn`` is set it
+    also leaves room below so the newest request can sit at the top and the
+    reply grows underneath it.
+    """
+
+    def __init__(self):
+        super().__init__(id="flow")
+        self.turn = None
+
+    @property
+    def turn_top(self) -> int:
+        if self.turn is None or not self.turn.is_attached:
+            return 0
+        return max(self.turn.virtual_region.y - 1, 0)
+
+    def get_content_height(self, container, viewport, width) -> int:
+        natural = super().get_content_height(container, viewport, width)
+        view = self.parent.size.height if self.parent else 0
+        return max(natural, self.turn_top + view)
+
+
+class ChatLog(VerticalScroll):
+    """Scrolls the conversation; follows new text unless the user scrolls away."""
+
+    def __init__(self):
+        self.flow = Flow()
+        super().__init__(self.flow, id="log")
+
+    async def add(self, widget) -> None:
+        await self.flow.mount(widget)
+
+    def clear(self) -> None:
+        self.flow.turn = None
+        self.flow.remove_children()
+
+    def start_turn(self, widget) -> None:
+        """Slide a newly sent message up to the top of the view."""
+        self.flow.turn = widget
+        self.anchor()
+        self.release_anchor()  # so that the move can be animated
+
+        def measure() -> None:  # the message has a position only once laid out
+            self.flow.refresh(layout=True)
+            self.set_timer(0.05, slide)
+
+        def slide() -> None:
+            self.scroll_to(y=self.flow.turn_top, duration=0.25, release_anchor=False, force=True)
+            # Follow the reply from here. A timer, not the animation's callback,
+            # which never fires when there is nothing to move.
+            self.set_timer(0.35, self.anchor)
+
+        self.call_after_refresh(measure)
 
 
 class Note(Static):
@@ -223,7 +280,9 @@ class StepGroup(Vertical):
         message.stop()
         if not self.opened:
             # Otherwise a view pinned to the bottom scrolls the opened steps away.
-            self.parent.release_anchor()
+            for ancestor in self.ancestors:
+                if isinstance(ancestor, ChatLog):
+                    ancestor.release_anchor()
         self.set_open(not self.opened)
         if self.opened:
             self.call_after_refresh(self.header.scroll_visible, animate=False, top=True)

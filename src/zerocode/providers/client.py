@@ -10,7 +10,7 @@ from typing import Awaitable, Callable
 import httpx
 
 from ..unicode import scrub
-from .base import Completion, ModelInfo, Provider, ProviderError, ToolCall
+from .base import Completion, ModelInfo, Provider, ProviderError, ToolCall, input_kinds
 
 OVERFLOW_HINTS = (
     "context length", "context_length", "maximum context", "context window", "too many tokens",
@@ -85,22 +85,35 @@ def _transport_error(error: Exception, timeout: float) -> ProviderError:
     return ProviderError("network", f"Network error: {error or type(error).__name__}", retryable=True)
 
 
+# The longest wait between attempts when retrying without limit.
+UNLIMITED_MAX_WAIT = 300.0
+
+
 async def with_retries(operation: Callable[[], Awaitable], limit: int, backoff: float,
                        on_retry: Callable[[int, float, ProviderError], None] | None = None,
-                       sleep=asyncio.sleep):
-    """Run ``operation``, retrying transient provider errors with exponential backoff."""
+                       sleep=asyncio.sleep,
+                       forever: Callable[[ProviderError], bool] | None = None):
+    """Run ``operation``, retrying transient provider errors with exponential backoff.
+
+    ``forever`` is asked about each error: while it accepts them there is no
+    limit, and once it declines the normal limit applies to the attempts so far.
+    """
     attempt = 0
     while True:
         try:
             return await operation()
         except ProviderError as error:
-            too_long = error.retry_after is not None and error.retry_after > 120
-            if not error.retryable or attempt >= limit or too_long:
-                raise
+            unlimited = forever is not None and forever(error)
+            if not unlimited:
+                too_long = error.retry_after is not None and error.retry_after > 120
+                if not error.retryable or attempt >= limit or too_long:
+                    raise
             attempt += 1
-            delay = min(backoff * 2 ** (attempt - 1), 60.0)
+            delay = min(backoff * 2 ** min(attempt - 1, 10), 60.0)
             if error.retry_after is not None:
                 delay = max(delay, error.retry_after)
+            if unlimited:
+                delay = min(delay, UNLIMITED_MAX_WAIT)
             if on_retry:
                 on_retry(attempt, delay, error)
             await sleep(delay)
@@ -273,6 +286,8 @@ class ProviderClient:
                 continue
             model_id = str(item["id"]).removeprefix("models/")
             top = item.get("top_provider") or {}
+            architecture = item.get("architecture")
+            inputs = (architecture if isinstance(architecture, dict) else item).get("input_modalities")
             models[model_id] = ModelInfo(
                 model_id,
                 int(item.get("context_length") or item.get("context_window")
@@ -280,6 +295,7 @@ class ProviderClient:
                 int(item.get("max_completion_tokens") or top.get("max_completion_tokens") or 0),
                 list(item.get("supported_parameters") or []),
                 item.get("reasoning") if isinstance(item.get("reasoning"), dict) else None,
+                inputs=input_kinds(inputs),
             )
         return sorted(models.values(), key=lambda m: m.id.lower())
 

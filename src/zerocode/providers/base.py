@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from dataclasses import asdict, dataclass, field
 from urllib.parse import urlsplit
 
@@ -18,6 +19,25 @@ PRESETS = {
 THINKING_STYLES = ("none", "reasoning_effort", "reasoning_object", "chat_template_kwargs")
 
 
+def input_kinds(value) -> list | None:
+    """Normalise a list of input types; model lists say "pdf" or "file" for documents."""
+    if not isinstance(value, list):
+        return None
+    return sorted({"file" if str(v) == "pdf" else str(v) for v in value}) or None
+
+
+# Used only when neither the provider nor the catalogue says what a model accepts.
+_SEES_IMAGES = re.compile(
+    r"(?i)(gemini|gemma-3(?!-1b)|gemma-4|gpt-4o|gpt-4\.1|gpt-5|claude|vision|[-/]vl\b|vl-|llava|pixtral"
+    r"|llama-4|multimodal|omni)")
+
+
+def sees_images(model: "ModelInfo") -> bool:
+    if model.inputs is not None:
+        return "image" in model.inputs
+    return bool(_SEES_IMAGES.search(model.id))
+
+
 @dataclass
 class ModelInfo:
     id: str
@@ -26,6 +46,7 @@ class ModelInfo:
     supported_parameters: list = field(default_factory=list)
     reasoning: dict | None = None
     thinking: dict | None = None  # fetched when the model is selected
+    inputs: list | None = None  # "image", "file"…; None = not known
 
     def to_dict(self) -> dict:
         return asdict(self)

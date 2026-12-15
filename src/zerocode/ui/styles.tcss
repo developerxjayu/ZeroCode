@@ -10,16 +10,27 @@ Screen { background: #0a0a0a; color: #e0e0e0; }
 }
 #composer-box {
     height: auto; margin: 0 2; max-width: 90; padding: 1 1 0 1;
-    background: #161616; border-left: thick #7aa2f7;
+    background: #161616; border-left: solid #7aa2f7;
 }
+#composer-box.goal { border-left: solid #ed8796; }
+#input-row { height: auto; }
 #composer {
-    height: auto; max-height: 6; min-height: 1; background: #161616; border: none; padding: 0;
+    width: 1fr; height: auto; max-height: 6; min-height: 1; background: #161616; border: none;
+    padding: 0;
 }
+#attach {
+    width: 3; margin-right: 1; content-align: center middle; background: #2a2a2a;
+    color: #e0e0e0; text-style: bold;
+}
+#continue { width: auto; margin-left: 1; padding: 0 1; background: #7aa2f7; color: #0a0a0a; text-style: bold; }
+#attach:hover, #continue:hover { text-style: bold reverse; }
+#attached { height: auto; color: #a6da95; margin-bottom: 1; }
 #composer:focus { border: none; }
 #chips { height: 1; margin: 1 0; }
 #chips Chip { width: auto; }
 #chip-mode { color: #7aa2f7; text-style: bold; }
 #chip-mode.ask { color: #f5a97f; }
+#chip-mode.goal { color: #ed8796; }
 #chip-model { color: #e0e0e0; }
 #chip-provider, #chip-thinking, .sep { color: #808080; }
 #chip-thinking.on { color: #f5a623; text-style: bold; }
@@ -42,8 +53,9 @@ Screen.narrow #composer-box { margin: 0; }
 Screen.narrow #usage, Screen.narrow .wide-only, Screen.narrow #chip-provider { display: none; }
 
 /* ---- conversation --------------------------------------------------- */
+#flow { height: auto; }
 .user-message {
-    background: #161616; border-left: thick #7aa2f7; padding: 0 1; margin: 1 0 0 0; height: auto;
+    background: #161616; border-left: solid #7aa2f7; padding: 0 1; margin: 1 0 0 0; height: auto;
 }
 .assistant { margin: 1 0 0 0; padding: 0; background: transparent; }
 .assistant MarkdownFence { margin: 0 0 1 0; max-height: 30; }

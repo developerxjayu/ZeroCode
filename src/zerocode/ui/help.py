@@ -19,6 +19,8 @@ KEYS = (
     ("ctrl+j", "new line (shift+enter where the terminal supports it)"),
     ("esc esc", "stop the agent"),
     ("tab", "switch Build / Ask"),
+    ("ctrl+r", "continue after a stop (same as the Continue button)"),
+    ("ctrl+g", "attach a file (same as +)"),
     ("ctrl+p", "menu (ctrl+home where the terminal sends it)"),
     ("ctrl+o", "choose a model"),
     ("ctrl+t", "choose the thinking level"),
@@ -30,7 +32,8 @@ KEYS = (
 MENU = (
     ("Chat", "new chat, resume or delete earlier ones"),
     ("Projects", "create projects, their sessions, files and editor"),
-    ("Settings", "providers, AI Config, default model and agent, permissions, web search, general"),
+    ("Settings", "providers, AI Config, default model and agent, permissions, web search, general, "
+                 "hard reset"),
     ("Help", "this page"),
 )
 TOOLS = (
@@ -79,8 +82,21 @@ class HelpScreen(Popup):
             "runs commands and reports what actually happened.")
         yield "Keys", _table(KEYS)
         yield "Menu", _table(MENU)
-        yield "Modes", _table((("Build", "reads, edits and runs commands"),
-                               ("Ask", "read-only: explains and searches, changes nothing")))
+        yield "Modes", _table((
+            ("Build", "reads, edits and runs commands, asking where Permissions say so"),
+            ("Ask", "read-only: explains and searches, changes nothing"),
+            ("Goal", "never asks, retries without limit, works until done or stopped. Tap the mode "
+                     "name to choose it. Settings set to Deny still apply.")))
+        yield "Continue", Text(
+            "When the agent stops before finishing (you stopped it, retries ran out or the step "
+            "limit was reached), ▶ Continue appears beside the input. Or just type what to do next.")
+        yield "Files and images", Text(
+            "When the model accepts images, + appears beside the input. Choose from the phone "
+            "(needs the Termux:API app and pkg install termux-api) or enter a path. Copies are kept "
+            "in the project's attachments folder.")
+        yield "Several API keys", Text(
+            "Settings → API Providers → a provider → API Keys. When one key hits its limit, the "
+            "next one is used.")
         yield "Chat screen", Text(
             "Tap the mode, model or thinking level under the input to change it. "
             "The agent's work is folded into lines such as “+ 1 command, 2 thoughts”; "

@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
-MODES = ("build", "ask")
+MODES = ("build", "ask", "goal")
+# Goal mode removes every approval, so it is chosen per chat and never a default.
+DEFAULT_MODES = ("build", "ask")
 THINKING = ("auto", "on", "off")
 LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")
 WEB_SEARCH = ("auto", "tavily", "duckduckgo")
@@ -209,7 +211,7 @@ class Settings:
             value, default = data[item.name], getattr(settings, item.name)
             if default is None or isinstance(value, type(default)):
                 setattr(settings, item.name, value)
-        if settings.default_mode not in MODES:
+        if settings.default_mode not in DEFAULT_MODES:
             settings.default_mode = "build"
         if settings.thinking not in THINKING:
             settings.thinking = "auto"

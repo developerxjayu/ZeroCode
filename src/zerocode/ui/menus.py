@@ -15,7 +15,7 @@ from rich.console import Group
 from rich.syntax import Syntax
 from rich.text import Text
 
-from .. import config, projects
+from .. import attachments, config, projects
 from ..agent import PermissionRequest
 from ..paths import data_dir
 from ..providers import Provider, ProviderError
@@ -56,6 +56,9 @@ async def busy(app, message: str, work, title: str = "Please wait"):
     if isinstance(value, ProviderError):
         app.warn(value.message)
         return None
+    if isinstance(value, attachments.AttachError):
+        app.warn(str(value))
+        return None
     raise value
 
 
@@ -91,12 +94,88 @@ def approval_popup(request: PermissionRequest) -> Menu:
 
 
 # -- composer selectors ------------------------------------------------------
+GOAL_WARNING = (
+    "The agent will run every command without asking, including ones that delete files, anywhere "
+    "Termux can reach. It retries without limit and works until the goal is done or you stop it "
+    "(esc esc). A web page or file it reads could try to steer it.")
+
+
 async def mode_menu(app) -> None:
     choice = await app.ask(Menu("Agent", [
-        Item("build", "Build", "reads, edits, runs"), Item("ask", "Ask", "read-only")],
-        selected=app.mode, search=False, footer="tab switches too"))
+        Item("build", "Build", "reads, edits, runs"), Item("ask", "Ask", "read-only"),
+        Item("goal", "Goal", "no approvals")],
+        selected=app.mode, search=False, footer="tab switches Build / Ask"))
+    if choice == "goal" and app.mode != "goal":
+        if not await confirm(app, "Turn on Goal mode?", "Turn on Goal mode", GOAL_WARNING):
+            return
     if choice:
         app.set_mode(choice)
+
+
+# -- attachments --------------------------------------------------------------
+PICKER_SETUP = (
+    "To pick files from the phone:\n"
+    "1. Install the Termux:API app from the same place as Termux (F-Droid or GitHub).\n"
+    "2. Run: pkg install termux-api\n"
+    "3. If the picker does not open, allow Termux:API to display over other apps.\n\n"
+    "Or choose “Enter a file path” (run termux-setup-storage once to reach ~/storage).")
+
+
+async def attach_menu(app) -> None:
+    from .app import MAX_ATTACHED
+
+    items = []
+    if len(app.pending) < MAX_ATTACHED:
+        items.append(Item("pick", "Choose from phone",
+                          "Android picker" if attachments.picker_available() else "needs setup"))
+        items.append(Item("path", "Enter a file path"))
+    if app.pending:
+        items.append(Item("clear", "Remove attachments", f"{len(app.pending)}"))
+    footer = f"Saved in the project's {attachments.FOLDER}/ folder"
+    choice = await app.ask(Menu("Attach", items, search=False, footer=footer))
+    if choice == "clear":  # the copies stay in the project
+        app.pending = []
+        app.refresh_composer()
+    elif choice == "path":
+        await attach_path(app)
+    elif choice == "pick" and not attachments.picker_available():
+        await app.ask(Menu("File picker", [Item("ok", "OK")], search=False, body=PICKER_SETUP))
+    elif choice == "pick":
+        root, redact = app.workdir, app.secrets.redact
+
+        async def pick_and_save():
+            picked = await attachments.pick()
+            try:
+                return attachments.save(root, picked, redact=redact)
+            finally:
+                picked.unlink(missing_ok=True)
+
+        item = await busy(app, "Choose a file in the Android picker, then come back here. "
+                               "Closed it without choosing? Press esc.", pick_and_save(), "Waiting for a file")
+        if item:
+            app.add_attachment(item)
+
+
+async def attach_path(app) -> None:
+    added = []
+
+    def validate(values):
+        raw = values["path"].strip().strip("'\"")
+        if not raw:
+            return "Enter the path of a file."
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = app.workdir / path
+        try:
+            added.append(attachments.save(app.workdir, path, path.name, app.secrets.redact))
+        except (attachments.AttachError, OSError) as error:
+            return str(error)
+
+    await app.ask(Form("Attach a file", [
+        Field("path", "File path", placeholder="~/storage/downloads/photo.jpg")],
+        validate=validate, submit="Attach"))
+    if added:
+        app.add_attachment(added[0])
 
 
 async def model_menu(app, for_default: bool = False) -> None:
@@ -393,6 +472,11 @@ async def file_actions(app, root: Path, relative: str) -> None:
 
 
 # -- settings ----------------------------------------------------------------------
+RESET_WARNING = (
+    "Deletes all chats, settings, providers, API keys, the project list and the global AGENTS.md, "
+    "as on a new install. Project folders and their files stay on the phone. This cannot be undone.")
+
+
 async def settings_menu(app) -> bool:
     selected = None
     while True:
@@ -406,6 +490,7 @@ async def settings_menu(app) -> bool:
             Item("permissions", "Permissions"),
             Item("web", "Web Search", SEARCH_NAMES[settings.web_search]),
             Item("general", "General Settings"),
+            Item("reset", "Hard reset", "erase everything", section=" "),
         ], selected=selected, footer=BACK_HINT))
         if choice is None:
             return False
@@ -426,6 +511,12 @@ async def settings_menu(app) -> bool:
             await permissions_menu(app)
         elif choice == "web":
             await web_menu(app)
+        elif choice == "reset":
+            if not app.may_change_session():
+                continue
+            if await confirm(app, "Hard reset ZeroCode?", "Erase everything", RESET_WARNING) \
+                    and app.hard_reset():
+                return True
         else:
             await general_menu(app)
 
@@ -612,9 +703,10 @@ async def providers_menu(app) -> None:
 async def configure_provider(app, provider: Provider) -> bool:
     """Edit endpoint and key. The stored key is never shown."""
     stored = app.secrets.get(provider.id)
+    extra = len(app.secrets.keys(provider.id)) - 1
+    kept = f"keep {mask(stored)}" + (f" and {extra} more" if extra > 0 else "")
     fields = [
-        Field("key", "API key", password=True,
-              placeholder=f"keep {mask(stored)}" if stored else "paste your key"),
+        Field("key", "API key", password=True, placeholder=kept if stored else "paste your key"),
         Field("url", "Base URL", provider.base_url),
     ]
     if provider.kind == "custom":
@@ -629,7 +721,9 @@ async def configure_provider(app, provider: Provider) -> bool:
         except (ProviderError, StorageError, OSError) as error:
             return str(error)
 
-    return await app.ask(Form(provider.name, fields, validate=validate)) is not None
+    note = ("A key typed here replaces the first one. A new address keeps only that key."
+            if extra > 0 else "")
+    return await app.ask(Form(provider.name, fields, validate=validate, help_text=note)) is not None
 
 
 async def add_provider(app) -> None:
@@ -724,8 +818,10 @@ async def manage_provider(app, provider_id: str) -> None:
         provider = app.registry.get(provider_id)
         if provider is None or not provider.configured:
             return
+        saved = len(app.secrets.keys(provider.id))
         choice = await app.ask(Menu(provider.name, [
             Item("models", "Models", f"{len(provider.enabled)} enabled"),
+            Item("keys", "API Keys", f"{saved} saved" if saved else "none"),
             Item("update", "Update API Key / Configuration", mask(app.secrets.get(provider.id))),
             Item("delete", "Delete"),
         ], selected=selected, footer=provider.base_url, search=False))
@@ -737,6 +833,8 @@ async def manage_provider(app, provider_id: str) -> None:
                 await models_menu(app, provider_id)
             elif not await fetch_and_select(app, provider_id):
                 await models_menu(app, provider_id)  # still allows a manual ID
+        elif choice == "keys":
+            await keys_menu(app, provider_id)
         elif choice == "update":
             await configure_provider(app, provider)
         elif await confirm(app, f"Delete {provider.name}?", "Delete provider",
@@ -744,3 +842,52 @@ async def manage_provider(app, provider_id: str) -> None:
             app.registry.delete(provider_id)
             app.provider_removed(provider_id)
             return
+
+
+def key_status(app, provider_id: str, key: str) -> str:
+    wait = app.secrets.cooling(provider_id, key)
+    if wait:
+        return f"resting {int(wait // 60) + 1} min"
+    return "in use" if key == app.secrets.get(provider_id) else "ready"
+
+
+async def keys_menu(app, provider_id: str) -> None:
+    """Several keys for one provider: when one hits a limit, the next is used."""
+    selected = None
+    while True:
+        provider = app.registry.get(provider_id)
+        if provider is None:
+            return
+        keys = app.secrets.keys(provider_id)
+        items = [Item(str(number), f"Key {number + 1}  {mask(key)}", key_status(app, provider_id, key))
+                 for number, key in enumerate(keys)]
+        items.append(Item("add", "+ Add another key", section=" "))
+        choice = await app.ask(Menu(f"{provider.name} keys", items, selected=selected, search=False,
+                                    footer="When one key hits its limit, the next is used."))
+        if choice is None:
+            app.refresh_composer()
+            return
+        selected = choice
+        if choice == "add":
+            def validate(values):
+                if not values["key"].strip():
+                    return "Paste the key, or press Cancel."
+                try:
+                    if not app.secrets.add(provider_id, values["key"]):
+                        return "That key is already saved."
+                except OSError as error:
+                    return str(error)
+
+            await app.ask(Form("Add API key", [Field("key", "API key", password=True)],
+                               validate=validate, submit="Add"))
+            continue
+        key = keys[int(choice)]
+        actions = [Item("use", "Use this key now")]
+        if len(keys) > 1:
+            actions.append(Item("remove", "Remove"))
+        action = await app.ask(Menu(f"Key {int(choice) + 1}  {mask(key)}", actions, search=False))
+        if action == "use":
+            app.secrets.use(provider_id, key)
+        elif action == "remove" and await confirm(app, "Remove this key?", "Remove", mask(key)):
+            app.secrets.remove(provider_id, key)
+            selected = None

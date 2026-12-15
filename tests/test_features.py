@@ -96,7 +96,7 @@ async def test_selecting_a_model_fetches_and_remembers_config(harness):
     assert capability.levels == ("minimal", "low", "high")
     model = h.registry.get(provider.id).model("gemini-x")
     assert model.context_length == 1_000_000 and model.max_output == 65536
-    assert (h.secrets.path.parent / "models-catalog.json").exists()
+    assert (h.secrets.path.parent / "models-catalog-v2.json").exists()
     # A refreshed model list must not throw the fetched details away.
     h.fake.models = [{"id": "gemini-x"}]
     await h.registry.refresh_models(h.registry.get(provider.id))
@@ -109,7 +109,7 @@ async def test_catalogue_offline_uses_cache_or_nothing(tmp_path):
         raise httpx.ConnectError("offline")
 
     assert await Catalog(tmp_path, httpx.MockTransport(down)).lookup("groq", "qwen/q") is None
-    (tmp_path / "models-catalog.json").write_text(json.dumps({"groq": {"qwen/q": {"reasoning": True}}}))
+    (tmp_path / "models-catalog-v2.json").write_text(json.dumps({"groq": {"qwen/q": {"reasoning": True}}}))
     stale = Catalog(tmp_path, httpx.MockTransport(down))
     assert await stale.lookup("groq", "qwen/q") == {"reasoning": True}
     assert await stale.lookup("custom", "qwen/q") is None
@@ -343,7 +343,7 @@ async def test_retry_removes_the_abandoned_thought_and_text(project):
         await send(pilot, "go")
         await finished(pilot)
         before = str(app.main.query_one(StepGroup).header.render())
-        app.main.query_one("#log").remove_children()
+        app.main.query_one("#flow").remove_children()
         app._group = None
         for event in (Event("tool_start", {"id": "1", "name": "read", "title": "read a"}),
                       Event("reasoning_delta", {"text": "half a thought"}),

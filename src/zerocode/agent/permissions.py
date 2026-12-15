@@ -22,7 +22,9 @@ Approver = Callable[[PermissionRequest], Awaitable[str]]
 
 
 class Permissions:
-    def __init__(self, policy: dict, approve: Approver | None, grants: set):
+    def __init__(self, policy: dict, approve: Approver | None, grants: set,
+                 unattended: Callable[[], bool] = lambda: False):
+        self.unattended = unattended  # Goal mode: nothing is asked
         self.policy = policy
         self.approve = approve
         self.grants = grants  # categories allowed for this session
@@ -34,6 +36,8 @@ class Permissions:
             if self.policy.get(category, "ask") == "deny":
                 return False, f"“{PERMISSIONS[category][0]}” is set to Deny in Settings → Permissions."
         async with self._lock:
+            if self.unattended():
+                return True, ""
             pending = [(c, d) for c, d in needs
                        if self.policy.get(c, "ask") == "ask" and (c == "destructive" or c not in self.grants)]
             if not pending:

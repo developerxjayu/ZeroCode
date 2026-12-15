@@ -8,12 +8,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from .. import attachments
 from ..config import AIConfig, Settings
 from ..paths import data_dir
 from ..providers import Completion, ModelInfo, ModelUnavailable, Provider, ProviderError, Registry
 from ..providers.adapters import (build_messages, build_payload, rejected_parameter,
                                   thinking_capability)
+from ..providers.base import sees_images
 from ..providers.client import with_retries
+from ..secrets import mask
 from ..storage import Session, Store, StorageError
 from ..tools import ToolContext, ToolError, ToolResult, tools_for
 from ..unicode import clean, scrub
@@ -43,6 +46,8 @@ class _Run:
     subagents: asyncio.Semaphore
     thinking: str
     level: str
+    mode: str
+    images_refused: bool = False
     step: int = 0
     spawned: int = 0
     partial: str = ""
@@ -55,6 +60,15 @@ class _Run:
     @property
     def ai(self) -> AIConfig:
         return self.settings.ai
+
+    @property
+    def unattended(self) -> bool:
+        """Goal mode. Switching away takes effect at once, so it can rein in a run."""
+        return self.mode == "goal" and self.session.mode == "goal"
+
+    @property
+    def max_steps(self) -> int:
+        return 0 if self.unattended else self.ai.max_steps
 
 
 class Agent:
@@ -110,28 +124,35 @@ class Agent:
         return rows + [("Note", note) for note in notices]
 
     # -- main loop ----------------------------------------------------------
-    async def run(self, session: Session, text: str) -> str:
-        """Carry out one user request. Returns done, max_steps, error or cancelled."""
+    async def run(self, session: Session, text: str, files: list | None = None,
+                  display: str | None = None) -> str:
+        """Carry out one user request. Returns done, max_steps, error or cancelled.
+
+        ``files`` are attachments saved in the project; ``display`` is what the
+        chat shows when it differs from the text sent (the Continue button).
+        """
         settings = self.store.load_settings()
         try:
             provider, model = self.registry.resolve(session)
         except ModelUnavailable as error:
             self._event("error", text=str(error))
-            self._event("done", status="error", changes=[], steps=0)
+            self._event("done", status="error", changes=[], steps=0, resumable=False)
             return "error"
         root = Path(session.workdir)
         if not root.is_dir():
             self._event("error", text=f"The project folder no longer exists: {root}")
-            self._event("done", status="error", changes=[], steps=0)
+            self._event("done", status="error", changes=[], steps=0, resumable=False)
             return "error"
+        mode = session.mode
         run = _Run(
-            session=session, settings=settings, provider=provider, model=model,
+            session=session, settings=settings, provider=provider, model=model, mode=mode,
             ctx=ToolContext(root, data_dir(), settings.ai, web_search=settings.web_search,
                             tavily_key=self.registry.secrets.get("tavily"),
                             redact=self.registry.secrets.redact,
                             transport=self.registry.client.transport),
             permissions=Permissions(settings.permissions, self.approve,
-                                    self.grants.setdefault(session.id, set())),
+                                    self.grants.setdefault(session.id, set()),
+                                    lambda: mode == "goal" and session.mode == "goal"),
             requests=asyncio.Semaphore(settings.ai.request_concurrency),
             subagents=asyncio.Semaphore(settings.ai.max_parallel_subagents),
             thinking=session.thinking or settings.thinking,
@@ -144,9 +165,16 @@ class Agent:
             if session.title == "New chat":
                 session.title = " ".join(text.split())[:60] or "New chat"
             session.meta["steps"] = 0
+            session.meta["status"] = "running"  # stays if the app is killed mid-run
             self.store.save_session(session)
-            self.store.add_message(session.id, "user", {"role": "user", "content": text})
-            self._event("user_message", text=text)
+            data = {"role": "user", "content": text, "mode": mode}
+            if files:
+                data["attachments"] = files
+            if display:
+                data["display"] = display
+            self.store.add_message(session.id, "user", data)
+            self._event("user_message", text=display or text, files=[f["name"] for f in files or []],
+                        continued=display is not None)
             settings.last_model = [provider.id, model.id]
             self.store.save_settings(settings)
             status = await self._loop(run)
@@ -192,10 +220,10 @@ class Agent:
             pass
 
     async def _loop(self, run: _Run) -> str:
-        tools = tools_for(run.session.mode)
+        tools = tools_for(run.mode)
         continuations = 0
-        limit = run.ai.max_steps
         while True:
+            limit = run.max_steps
             if limit and run.step >= limit:
                 return "max_steps"
             run.step += 1
@@ -221,7 +249,7 @@ class Agent:
                     return "max_steps"
                 continue
             if completion.finish_reason == "length":
-                if run.ai.auto_continue and continuations < MAX_CONTINUATIONS:
+                if run.unattended or (run.ai.auto_continue and continuations < MAX_CONTINUATIONS):
                     continuations += 1
                     self._notice(run, "Reply reached the output limit; continuing.", once=False)
                     self.store.add_message(run.session.id, "user", {
@@ -236,7 +264,7 @@ class Agent:
     # -- model calls --------------------------------------------------------
     async def _next_completion(self, run: _Run, tools: dict, last: bool) -> Completion:
         project = self.store.project(run.session.project_id)
-        system = prompts.system_prompt(run.session.mode, run.ctx.root, run.ctx.data_dir,
+        system = prompts.system_prompt(run.mode, run.ctx.root, run.ctx.data_dir,
                                        project.description if project else "")
         if last:
             system += ("\n\nYou have reached the step limit. Do not call tools. Summarise what was done, "
@@ -250,6 +278,7 @@ class Agent:
 
         summary, chat = context.active_messages(self.store.messages(run.session.id))
         history = context.build_history(summary, chat)
+        overhead += attachments.extra_tokens(history)
         estimate = overhead + context.estimate_tokens(history)
         if run.ai.auto_compaction and estimate * run.ratio >= trigger:
             history = await self._compact(run, budget)
@@ -263,8 +292,13 @@ class Agent:
 
         overflowed = False
         while True:
+            images = sees_images(run.model) and not run.images_refused
+            documents = (run.provider.kind == "openrouter" and "file" in (run.model.inputs or [])
+                         and not run.images_refused)
+            sent = attachments.render(history, run.ctx.root, prompts.MODE_TAGS, images, documents)
+            with_files = any(isinstance(m.get("content"), list) for m in sent)
             messages = [{"role": "system", "content": system}]
-            messages += build_messages(run.provider, run.model, history)
+            messages += build_messages(run.provider, run.model, sent)
             payload, notices = build_payload(run.provider, run.model, messages, schemas,
                                              run.ai, run.thinking, run.level)
             if last:
@@ -272,8 +306,16 @@ class Agent:
             for note in notices:
                 self._notice(run, note)
             try:
-                completion = await self._call(run, payload, self._on_delta(run))
+                completion = await self._call(run, payload, self._on_delta(run), with_files)
             except ProviderError as error:
+                if with_files and error.kind in ("bad_request", "context_overflow", "not_found"):
+                    # Otherwise the same file would break every later request.
+                    run.images_refused = True
+                    self._notice(run, "The provider rejected the attached file, so it was left out. "
+                                      f"({error.message[:200]})", once=False)
+                    self._event("stream_reset")
+                    run.partial = run.reasoning = ""
+                    continue
                 if error.kind != "context_overflow" or overflowed or not run.ai.auto_compaction:
                     raise
                 overflowed = True
@@ -296,26 +338,47 @@ class Agent:
                 self._event("reasoning_delta", text=text)
         return on_delta
 
-    async def _call(self, run: _Run, payload: dict, on_delta=None) -> Completion:
-        """One model request with retries and removal of rejected optional parameters."""
+    async def _call(self, run: _Run, payload: dict, on_delta=None, with_files: bool = False) -> Completion:
+        """One model request: key rotation, retries and removal of rejected optional parameters."""
         client = self.registry.client
-        key = self.registry.secrets.get(run.provider.id)
+        secrets = self.registry.secrets
 
-        async def attempt():
-            async with run.requests:
-                return await client.chat(run.provider, key, payload, run.ai.request_timeout, on_delta)
-
-        def on_retry(number: int, delay: float, error: ProviderError):
+        def reset_stream() -> None:
             if on_delta:
                 run.partial = run.reasoning = ""
                 self._event("stream_reset")
-            self._event("retry", attempt=number, limit=run.ai.retry_limit, delay=delay,
-                        text=self.registry.secrets.redact(error.message))
+
+        def on_rotate(old: str, new: str, error: ProviderError) -> None:
+            reset_stream()
+            self._notice(run, f"Key {mask(old)} could not be used ({error.kind.replace('_', ' ')}); "
+                              f"switched to key {mask(new)}.", once=False)
+
+        async def attempt():
+            async def send(key: str):
+                async with run.requests:
+                    return await client.chat(run.provider, key, payload, run.ai.request_timeout, on_delta)
+
+            return await self.registry.with_key(run.provider.id, send, on_rotate)
+
+        def on_retry(number: int, delay: float, error: ProviderError):
+            reset_stream()
+            self._event("retry", attempt=number, limit=0 if run.unattended else run.ai.retry_limit,
+                        delay=delay, text=secrets.redact(error.message))
+
+        def keep_trying(error: ProviderError) -> bool:
+            """Goal mode retries everything that a later attempt is not certain to repeat."""
+            if not run.unattended:  # switched away mid-run: the normal limit applies
+                return False
+            if error.kind == "context_overflow":
+                return False  # handled by compaction
+            if error.kind == "bad_request":
+                return not with_files and not rejected_parameter(payload, error.message)
+            return True
 
         while True:
             try:
                 return await with_retries(attempt, run.ai.retry_limit, run.ai.retry_backoff,
-                                          on_retry, self.sleep)
+                                          on_retry, self.sleep, keep_trying)
             except ProviderError as error:
                 name = rejected_parameter(payload, error.message) if error.kind == "bad_request" else None
                 if not name:
@@ -396,7 +459,7 @@ class Agent:
     async def _execute(self, run: _Run, tools: dict, call, subagent: bool = False) -> ToolResult:
         tool = tools.get(call.name)
         if tool is None:
-            why = "is not available in Ask mode" if run.session.mode == "ask" else "does not exist"
+            why = "is not available in Ask mode" if run.mode == "ask" else "does not exist"
             return ToolResult(False, f"Tool “{call.name}” {why}.", call.name)
         try:
             args = json.loads(call.arguments or "{}")
@@ -409,9 +472,11 @@ class Agent:
             title = self.registry.secrets.redact(tool.summary(args))
             self._event("tool_start", id=call.id, name=call.name, title=title, subagent=subagent)
             signature = (call.name, json.dumps(args, sort_keys=True))
+            repeating = False
             if not subagent:
                 run.recent = (run.recent + [signature])[-LOOP_THRESHOLD:]
-                if run.recent.count(signature) >= LOOP_THRESHOLD:
+                repeating = run.recent.count(signature) >= LOOP_THRESHOLD
+                if repeating and not run.unattended:
                     allowed, _ = await run.permissions.ask(PermissionRequest(
                         title, [("Possible loop", f"The same call was made {LOOP_THRESHOLD} times in a row")],
                         can_remember=False), [])
@@ -434,7 +499,11 @@ class Agent:
                 self.registry.secrets.redact(preview))
             if not allowed:
                 return ToolResult(False, f"Permission denied: {reason}", title)
-            return await tool.run(args, run.ctx)
+            result = await tool.run(args, run.ctx)
+            if repeating and run.unattended:  # nobody to ask: tell the model instead
+                result.output += ("\n\n[Note: this exact call has now been made several times. "
+                                  "If it is not making progress, try a different approach.]")
+            return result
         except ToolError as error:
             return ToolResult(False, str(error), title)
         except OSError as error:
@@ -475,7 +544,7 @@ class Agent:
             schemas = [tool.schema() for tool in tools.values()]
             history: list[dict] = [{"role": "user", "content": task}]
             system = prompts.system_prompt("ask", run.ctx.root, run.ctx.data_dir, subagent=kind)
-            steps = min(SUBAGENT_STEPS, run.ai.max_steps or SUBAGENT_STEPS)
+            steps = min(SUBAGENT_STEPS, run.max_steps or SUBAGENT_STEPS)
             budget = self.context_budget(run.ai, run.model)
             for step in range(1, steps + 1):
                 final = step == steps and steps > 1

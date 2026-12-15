@@ -18,7 +18,7 @@ def tools_for(mode: str, subagent: bool = False) -> dict[str, Tool]:
         # Subagents study the project itself: no nesting and no web access.
         if subagent and (not tool.read_only or tool.name in ("delegate", "web_search", "web_fetch")):
             continue
-        if mode != "build" and not tool.read_only:
+        if mode == "ask" and not tool.read_only:
             continue
         chosen[tool.name] = tool
     return chosen

@@ -144,6 +144,18 @@ class Store:
         with self._lock:
             self._db.close()
 
+    def reset(self) -> None:
+        """Delete the database, including set-aside damaged copies, and start empty."""
+        with self._lock:
+            self._db.close()
+            try:
+                for path in self.path.parent.glob(f"{self.path.name}*"):
+                    path.unlink(missing_ok=True)
+            except OSError as error:
+                raise StorageError(f"Could not delete the database: {error}") from error
+            finally:
+                self._db = self._open()
+
     def _execute(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
         with self._lock:
             try:

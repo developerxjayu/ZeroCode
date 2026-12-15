@@ -28,7 +28,7 @@ def _trim(data: dict) -> dict:
         if not isinstance(models, dict):
             continue
         result[section] = {
-            model_id: {k: entry[k] for k in ("reasoning", "reasoning_options", "limit") if k in entry}
+            model_id: {k: entry[k] for k in ("reasoning", "reasoning_options", "limit", "modalities") if k in entry}
             for model_id, entry in models.items() if isinstance(entry, dict)
         }
     return result
@@ -36,7 +36,7 @@ def _trim(data: dict) -> dict:
 
 class Catalog:
     def __init__(self, directory: Path, transport: httpx.AsyncBaseTransport | None = None):
-        self.path = directory / "models-catalog.json"
+        self.path = directory / "models-catalog-v2.json"  # v2 added modalities
         self.transport = transport
         self._data: dict | None = None
         self._stamp = 0.0
@@ -61,6 +61,9 @@ class Catalog:
         if not isinstance(data, dict):
             raise ValueError("unexpected catalogue format")
         return _trim(data)
+
+    def forget(self) -> None:
+        self._data, self._stamp = None, 0.0
 
     async def load(self) -> dict:
         """The catalogue, refreshed daily. An old or empty one is used when offline."""
