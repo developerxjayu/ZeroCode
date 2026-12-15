@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import os
+import shutil
 import stat
 
 import pytest
@@ -201,8 +202,9 @@ async def test_picker_waits_for_the_file_android_writes_later(tmp_path, monkeypa
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     script = bin_dir / "termux-storage-get"
+    sh = shutil.which("sh")  # Termux has no /bin/sh
     # Like the real one: returns at once, the file appears afterwards.
-    script.write_text('#!/bin/sh\n( sleep 0.2; printf "\\211PNG\\r\\n\\032\\nxx" > "$1" ) >/dev/null 2>&1 &\n')
+    script.write_text(f'#!{sh}\n( sleep 0.2; printf "\\211PNG\\r\\n\\032\\nxx" > "$1" ) >/dev/null 2>&1 &\n')
     script.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     assert attachments.picker_available()
@@ -210,7 +212,7 @@ async def test_picker_waits_for_the_file_android_writes_later(tmp_path, monkeypa
     assert picked.read_bytes().startswith(b"\x89PNG")
     picked.unlink()
 
-    script.write_text("#!/bin/sh\nexit 0\n")  # picker closed without choosing
+    script.write_text(f"#!{sh}\nexit 0\n")  # picker closed without choosing
     try:
         await attachments.pick(timeout=0.3, settle=0.2, poll=0.05)
         raise AssertionError("expected no file")
