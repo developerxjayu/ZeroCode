@@ -73,12 +73,13 @@ class _Run:
 
 class Agent:
     def __init__(self, store: Store, registry: Registry, emit: Callable[[Event], None],
-                 approve: Approver | None = None, sleep=asyncio.sleep):
+                 approve: Approver | None = None, sleep=asyncio.sleep, ask_user=None):
         self.store = store
         self.registry = registry
         self.emit = emit
         self.approve = approve
         self.sleep = sleep
+        self.ask_user = ask_user  # async (question, options) -> answer or None
         self.grants: dict[str, set] = {}
 
     def _event(self, kind: str, **data) -> None:
@@ -148,8 +149,10 @@ class Agent:
             session=session, settings=settings, provider=provider, model=model, mode=mode,
             ctx=ToolContext(root, data_dir(), settings.ai, web_search=settings.web_search,
                             tavily_key=self.registry.secrets.get("tavily"),
+                            github_token=self.registry.secrets.get("github"),
+                            github_shell=settings.github_shell,
                             redact=self.registry.secrets.redact,
-                            transport=self.registry.client.transport),
+                            transport=self.registry.client.transport, ask=self.ask_user),
             permissions=Permissions(settings.permissions, self.approve,
                                     self.grants.setdefault(session.id, set()),
                                     lambda: mode == "goal" and session.mode == "goal"),
@@ -265,7 +268,8 @@ class Agent:
     async def _next_completion(self, run: _Run, tools: dict, last: bool) -> Completion:
         project = self.store.project(run.session.project_id)
         system = prompts.system_prompt(run.mode, run.ctx.root, run.ctx.data_dir,
-                                       project.description if project else "")
+                                       project.description if project else "",
+                                       custom=project.instructions if project else "")
         if last:
             system += ("\n\nYou have reached the step limit. Do not call tools. Summarise what was done, "
                        "what was verified, and what remains.")

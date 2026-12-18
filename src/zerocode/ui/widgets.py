@@ -194,8 +194,9 @@ class Thought(Collapsible):
 # Tool name → what it is called in the summary line.
 STEP_KINDS = {"shell": "command", "write": "edit", "edit": "edit", "patch": "edit", "read": "read",
               "list": "read", "glob": "search", "grep": "search", "web_search": "web search",
-              "web_fetch": "page", "delegate": "subagent"}
-_ORDER = ("command", "edit", "read", "search", "web search", "page", "subagent", "tool call", "thought")
+              "web_fetch": "page", "delegate": "subagent", "question": "question"}
+_ORDER = ("command", "edit", "read", "search", "web search", "page", "subagent", "question", "tool call",
+          "thought")
 
 
 def summary_text(entries: list) -> tuple[str, int]:

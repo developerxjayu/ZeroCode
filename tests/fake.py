@@ -31,12 +31,19 @@ class FakeProvider:
         self.headers: list[dict] = []
         self.counter = 0
         self.catalog: dict = {}  # served as the models.dev catalogue
+        self.github = None  # optional handler for api.github.com
+        self.github_requests: list = []
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.headers.append(dict(request.headers))
+        if request.url.host == "api.github.com":
+            self.github_requests.append(request)
+            if self.github is None:
+                return httpx.Response(404, json={"message": "Not Found"})
+            return self.github(request)
         if request.url.host == "models.dev":
             return httpx.Response(200, json=self.catalog)
         if request.url.path.endswith("/key"):

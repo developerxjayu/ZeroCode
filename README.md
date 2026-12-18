@@ -85,8 +85,9 @@ Open the menu and choose **Help** for keys, tools, commands and current permissi
 ## Modes and tools
 
 - **Build** can `read`, `write`, `edit`, `patch`, `shell`, `glob`, `grep`, `list`, `delegate`,
-  `web_search` and `web_fetch`.
-- **Ask** is read-only: everything except `write`, `edit`, `patch` and `shell`. Enforced by the app.
+  `web_search`, `web_fetch`, `question`, `github_get`, `github_api` and `gh`.
+- **Ask** is read-only: everything except `write`, `edit`, `patch`, `shell`, `github_api` and `gh`.
+  Enforced by the app.
 - **Goal** has Build's tools but never asks for approval, retries without limit and has no step
   limit: it works until the goal is done or you stop it (Esc Esc). Tap the mode name to choose
   it (Tab skips it), after a warning. It is never a default, and a chat reopened later is back
@@ -96,6 +97,38 @@ Open the menu and choose **Help** for keys, tools, commands and current permissi
 - The model is told its mode on every message (`[Mode: …]`), so it knows after you switch.
 - `delegate` starts read-only *explore* or *plan* subagents (no web access).
 - `AGENTS.md` in your project (and `~/.zerocode/AGENTS.md`) is added to the instructions.
+
+## GitHub
+
+The menu order is Chat, Projects, **GitHub**, Settings, Help. There you save an access token
+(*github.com/settings/tokens*; classic with `repo`, or fine-grained for chosen repositories), check
+the connection, or take the token from the `gh` program (`pkg install gh`, then `gh auth login`).
+
+The agent then has `github_get` (read the REST API, also in Ask mode), `github_api` (any method)
+and `gh` (the GitHub CLI, given as a list of arguments, with no shell). Git itself (clone, commit,
+push) runs through the shell tool. *Shell commands may use it* is OFF by default; turn it ON and `git`
+and `gh` inside shell commands sign in with the token, so `git push` works. Be aware that then every
+shell command can read the token (`env`, `echo $GH_TOKEN | rev`, …) and could send it anywhere, so
+use a fine-grained token limited to the repositories you need, and only then.
+
+- *Read GitHub* is allowed and *Change GitHub* asks first (Settings → Permissions), showing the
+  request body. `DELETE` and commands such as `gh repo delete` are also "destructive": they ask
+  every time. Pushing is a shell command, so the *shell* setting decides.
+- The token is stored with your API keys (mode 600), is only sent to api.github.com or handed to
+  `gh`, and is redacted from everything the model sees (except through shell commands when the
+  setting above is ON). `gh auth`, `gh config`, `gh alias`, `gh extension` and any host other than
+  github.com (`-R host/o/r`, URLs) are refused. Redirects are not followed. Unclear `gh api` flags
+  are treated as a destructive change and ask every time.
+- Issue and pull-request text is untrusted: it is given to the model marked as such, but it can
+  still try to steer it. In Goal mode nothing asks, so be careful what you point it at.
+
+## Questions, instructions and landscape
+
+- The agent can ask you a question (`question` tool) with options and *Type your own answer…*.
+  Esc skips it. Not available in Goal mode, which never waits for you.
+- **Projects → a project → Custom Instruction** sets instructions for every chat of that project,
+  kept inside ZeroCode (not a file in the project), added after any `AGENTS.md`.
+- Esc Esc stops the agent wherever the focus is; Ctrl+C always does too.
 
 ## Continue, files and keys
 

@@ -164,6 +164,8 @@ PERMISSIONS = {
     "delete": ("Delete files", "ask"),
     "external": ("Access outside the project", "ask"),
     "destructive": ("Potentially destructive commands", "ask"),
+    "github_read": ("Read GitHub (issues, PRs, repos)", "allow"),
+    "github_write": ("Change GitHub (create, edit, merge)", "ask"),
     "search": ("Search the web", "allow"),
     "fetch": ("Fetch web pages", "ask"),
     "local": ("Fetch local network addresses", "ask"),
@@ -197,6 +199,7 @@ class Settings:
     show_reasoning: bool = True
     menu_key: str = "ctrl+p"
     web_search: str = "auto"
+    github_shell: bool = False  # shell commands may use the saved GitHub token (off: they can read it)
 
     def to_dict(self) -> dict:
         return asdict(self)

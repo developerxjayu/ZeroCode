@@ -448,8 +448,14 @@ async def test_keys_menu_adds_a_second_key(project):
         await pilot.press("enter")
         await popup(pilot, "keys")
         assert app.secrets.keys(provider.id) == ["test-key-123456", "another-key-222222"]
-        shown = " ".join(str(o.prompt) for o in app.screen.query_one("OptionList").options)
-        assert "another-key" not in shown
+        from io import StringIO
+
+        from rich.console import Console
+
+        out = StringIO()
+        for option in app.screen.query_one("OptionList").options:
+            Console(file=out, width=100, color_system=None).print(option.prompt)
+        assert "another-key" not in out.getvalue() and "••••2222" in out.getvalue()
 
 
 async def test_hard_reset_from_settings_asks_first(project):

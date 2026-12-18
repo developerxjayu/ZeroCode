@@ -13,7 +13,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, OptionList, Select, Static
+from textual.widgets import Button, Input, OptionList, Select, Static, TextArea
 from textual.widgets.option_list import Option
 
 from .text import sanitize
@@ -66,6 +66,26 @@ class Popup(SafeDismiss, ModalScreen):
         return Horizontal(Static(sanitize(title), classes="popup-title", markup=False), close,
                           classes="popup-head")
 
+    def fit_height(self, scroller, others) -> None:
+        """Give the scrolling part exactly the room left in the box.
+
+        "1fr" inside a box that sizes itself to its content overshoots on a short
+        screen (a phone held sideways), which hid the last rows and the footer.
+        """
+        if not self.is_attached or not self.size.height:
+            return
+        used = 2  # the box's own padding
+        for widget in others:
+            if widget.display:
+                used += widget.outer_size.height + widget.styles.margin.height
+        scroller.styles.max_height = max(self.size.height * 92 // 100 - used, 3)
+
+    def refit(self) -> None:
+        """Override: call fit_height for this popup's scrolling part."""
+
+    def on_resize(self, event) -> None:
+        self.call_after_refresh(self.refit)
+
     def on_click(self, event) -> None:
         # Tapping "esc" or outside the box goes back, for touch users.
         widget = event.widget
@@ -111,6 +131,27 @@ class Menu(Popup):
         self._opened = time.monotonic()
         self.fill(self.selected)
         self.query_one(Input if self.search else OptionList).focus()
+        self.call_after_refresh(self.refit)
+
+    def refit(self) -> None:
+        if not self.is_attached or not self.size.height:
+            return
+        fixed = [self.query_one(".popup-head"), self.query_one(".popup-help")]
+        if self.search:
+            fixed.append(self.query_one(".popup-search"))
+        listing = self.query_one(OptionList)
+        if self.body is None:
+            self.fit_height(listing, fixed)
+            return
+        # A long question must not push the options off the screen: the options keep at least
+        # a few rows and the text above them scrolls in what is left.
+        body = self.query_one(".popup-body")
+        used = 2 + sum(w.outer_size.height + w.styles.margin.height for w in fixed if w.display)
+        room = self.size.height * 92 // 100 - used - body.styles.margin.height
+        cap = max(min(12, room - 3), 2)
+        body.styles.max_height = cap
+        shown = min(body.children[0].outer_size.height, cap)
+        listing.styles.max_height = max(room - shown, 2)
 
     def _prompt(self, item: Item):
         label = Text(sanitize(item.label), overflow="ellipsis", no_wrap=True)
@@ -202,6 +243,7 @@ class Menu(Popup):
     def _highlighted(self, event: OptionList.OptionHighlighted) -> None:
         item = next((i for i in self.items if i.key == event.option.id), None)
         self.query_one(".popup-help", Static).update(item.help if item and item.help else self.footer)
+        self.call_after_refresh(self.refit)
 
 
 class Checklist(Menu):
@@ -267,6 +309,11 @@ class Form(Popup):
 
     def on_mount(self) -> None:
         self.query_one(f"#f-{self.fields[0].key}").focus()
+        self.call_after_refresh(self.refit)
+
+    def refit(self) -> None:
+        self.fit_height(self.query_one(".form-fields"), [
+            self.query_one(".popup-head"), self.query_one(".form-error"), self.query_one(".form-buttons")])
 
     def values(self) -> dict:
         return {f.key: str(self.query_one(f"#f-{f.key}").value) for f in self.fields}
@@ -276,6 +323,7 @@ class Form(Popup):
         error = self.validate(values) if self.validate else None
         if error:
             self.query_one(".form-error", Static).update(error)
+            self.call_after_refresh(self.refit)
         else:
             self.dismiss(values)
 
@@ -294,6 +342,77 @@ class Form(Popup):
             self.save()
         else:
             self.dismiss(None)
+
+
+class TextEdit(Popup):
+    """Several lines of text. Dismisses with the text (possibly empty) or None."""
+
+    BINDINGS = [Binding("ctrl+s", "save", "Save", priority=True)]
+
+    def __init__(self, title: str, text: str = "", help_text: str = "", limit: int = 8000):
+        super().__init__()
+        self.title_text = title
+        self.original = text
+        self.help_text = help_text
+        self.limit = limit
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="popup-box"):
+            yield self.header(self.title_text)
+            if self.help_text:
+                yield Static(self.help_text, classes="popup-help", markup=False)
+            yield TextArea(self.original, id="text-edit", soft_wrap=True, show_line_numbers=False,
+                           tab_behavior="focus")
+            yield Static("", classes="form-error", markup=False)
+            with Horizontal(classes="form-buttons"):
+                yield Button("Save", id="save", compact=True, variant="primary")
+                yield Button("Cancel", id="cancel", compact=True)
+
+    def on_mount(self) -> None:
+        self.query_one(TextArea).focus()
+        self.call_after_refresh(self.refit)
+
+    def refit(self) -> None:
+        others = [self.query_one(".popup-head"), self.query_one(".form-error"),
+                  self.query_one(".form-buttons")]
+        if self.help_text:
+            others.append(self.query_one(".popup-help"))
+        self.fit_height(self.query_one(TextArea), others)
+
+    @property
+    def dirty(self) -> bool:
+        return self.query_one(TextArea).text != self.original
+
+    def action_save(self) -> None:
+        text = self.query_one(TextArea).text
+        if len(text) > self.limit:
+            self.query_one(".form-error", Static).update(
+                f"{len(text)} characters: the limit is {self.limit}. Shorten it.")
+            self.call_after_refresh(self.refit)
+            return
+        self.dismiss(text)
+
+    def action_cancel(self) -> None:
+        if not self.dirty:
+            self.dismiss(None)
+            return
+        self.app.run_worker(self._confirm(), exit_on_error=False)
+
+    async def _confirm(self) -> None:
+        choice = await self.app.push_screen_wait(Menu(
+            "Unsaved changes", [Item("keep", "Keep editing"), Item("save", "Save"),
+                                Item("discard", "Discard changes")], search=False))
+        if choice == "save":
+            self.action_save()
+        elif choice == "discard":
+            self.dismiss(None)
+
+    @on(Button.Pressed)
+    def _button(self, event: Button.Pressed) -> None:
+        if event.button.id == "save":
+            self.action_save()
+        else:
+            self.action_cancel()
 
 
 class Busy(Popup):

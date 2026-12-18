@@ -88,6 +88,9 @@ class ZeroCodeApp(App):
         Binding("ctrl+r", "continue", "Continue", priority=True),
         Binding("ctrl+g", "attach", "Attach", priority=True),
         Binding("ctrl+c", "stop_or_quit", "Stop", priority=True),
+        # Esc reaches here when something other than the input has focus (a steps
+        # line you tapped, say). Popups and the input handle Esc before this.
+        Binding("escape", "escape_key", "Stop", show=False),
     ]
 
     def __init__(self, workdir: Path | None = None, client: ProviderClient | None = None,
@@ -97,7 +100,8 @@ class ZeroCodeApp(App):
         self.store = store or Store(directory)
         self.secrets = secrets or Secrets(directory)
         self.registry = Registry(self.store, self.secrets, client)
-        self.agent = Agent(self.store, self.registry, self._on_event, self._approve)
+        self.agent = Agent(self.store, self.registry, self._on_event, self._approve,
+                           ask_user=self._ask_user)
         self.settings = self.store.load_settings()
         self.launch_dir = Path(workdir or Path.cwd()).resolve()
         self.session: Session | None = None
@@ -321,7 +325,8 @@ class ZeroCodeApp(App):
 
     # -- actions -------------------------------------------------------------
     def check_action(self, action: str, parameters: tuple) -> bool | None:
-        if action in ("menu", "menu_home", "model", "thinking", "new_chat", "steps", "continue", "attach"):
+        if action in ("menu", "menu_home", "model", "thinking", "new_chat", "steps", "continue", "attach",
+                      "escape_key"):
             return self.screen is self.screen_stack[0]
         if action == "stop_or_quit":
             return not isinstance(self.screen, EditorScreen)  # ctrl+c copies there
@@ -358,6 +363,9 @@ class ZeroCodeApp(App):
             if not group.opened:
                 self.main.query_one("#log", VerticalScroll).release_anchor()
             group.set_open(not group.opened)
+
+    def action_escape_key(self) -> None:
+        self.on_composer_stop()
 
     def action_new_chat(self) -> None:
         self.new_chat(self.project)
@@ -616,6 +624,43 @@ class ZeroCodeApp(App):
             raise
         finally:
             self._activity = "Working"
+
+    async def _show(self, popup):
+        """Show a popup from the agent's task and wait for its result."""
+        future = asyncio.get_running_loop().create_future()
+
+        def answered(choice) -> None:
+            if not future.done():
+                future.set_result(choice)
+
+        await self.push_screen(popup, answered)
+        try:
+            return await future
+        except asyncio.CancelledError:
+            if popup.is_attached:
+                popup.dismiss(None)
+            raise
+
+    async def _ask_user(self, question: str, options: list) -> str | None:
+        """The agent's question tool: choose an option or type an answer. None if dismissed."""
+        self.bell()
+        self._activity = "Waiting for your answer"
+        try:
+            while True:
+                choice = await self._show(menus.question_popup(question, options))
+                if choice is None:
+                    return None
+                if choice != menus.OWN_ANSWER:
+                    answer = options[int(choice)]
+                    break
+                typed = await self._show(menus.answer_form(question))
+                if typed is not None and typed["answer"].strip():
+                    answer = typed["answer"].strip()
+                    break  # Esc or an empty box goes back to the options
+        finally:
+            self._activity = "Working"
+        await self._mount(Note(f"Q: {question}\nA: {answer}"))
+        return answer
 
     def _on_event(self, event: Event) -> None:
         self._events.put_nowait((self.session.id if self.session else None, event))

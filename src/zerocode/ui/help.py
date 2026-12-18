@@ -31,7 +31,8 @@ KEYS = (
 )
 MENU = (
     ("Chat", "new chat, resume or delete earlier ones"),
-    ("Projects", "create projects, their sessions, files and editor"),
+    ("Projects", "create projects, their sessions, files, editor and Custom Instruction"),
+    ("GitHub", "access token, check the connection, import it from gh, shell access to it"),
     ("Settings", "providers, AI Config, default model and agent, permissions, web search, general, "
                  "hard reset"),
     ("Help", "this page"),
@@ -44,6 +45,9 @@ TOOLS = (
     ("delegate", "give a task to a read-only subagent"),
     ("web_search", "search with Tavily or DuckDuckGo"),
     ("web_fetch", "read a web page or local server"),
+    ("github_get, github_api", "read, or (asking first) change, GitHub through its API"),
+    ("gh", "run the GitHub CLI (pkg install gh)"),
+    ("question", "ask you a question with options or your own answer (not in Goal mode)"),
 )
 COMMANDS = (
     ("zerocode", "start in the current folder"),

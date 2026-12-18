@@ -23,10 +23,11 @@ from ..providers.adapters import pick_level, thinking_capability
 from ..providers.base import THINKING_STYLES, validate_base_url
 from ..secrets import mask
 from ..storage import Session, StorageError
+from ..tools import github as github_tool
 from ..tools import web
 from .editor import EditorScreen
 from .help import HelpScreen
-from .popups import Busy, Checklist, Field, Form, Item, Menu
+from .popups import Busy, Checklist, Field, Form, Item, Menu, TextEdit
 from .text import reveal, sanitize, shorten
 
 BACK_HINT = "↑↓ move · enter select · esc back"
@@ -91,6 +92,21 @@ def approval_popup(request: PermissionRequest) -> Menu:
     risky = cut or not request.can_remember or any("Delet" in label for label, _ in request.reasons)
     return Menu(f"Permission: {shorten(reveal(request.title), 40)}", items, selected="deny" if risky else "once",
                 body=Group(*parts), search=False, guard=0.5, footer="esc denies")
+
+
+OWN_ANSWER = "own"
+
+
+def question_popup(question: str, options: list) -> Menu:
+    items = [Item(str(n), option) for n, option in enumerate(options)]
+    items.append(Item(OWN_ANSWER, "Type your own answer…"))
+    return Menu("Question from the agent", items, body=sanitize(question), search=False, guard=0.4,
+                footer="↑↓ move · enter select · esc skips the question")
+
+
+def answer_form(question: str) -> Form:
+    return Form("Your answer", [Field("answer", "Answer", placeholder="type here")],
+                help_text=sanitize(question)[:300], submit="Send")
 
 
 # -- composer selectors ------------------------------------------------------
@@ -274,6 +290,7 @@ async def main_menu(app) -> None:
         choice = await app.ask(Menu("Menu", [
             Item("chat", "Chat", "new · history", section="Go to"),
             Item("projects", "Projects", "files · sessions", section="Go to"),
+            Item("github", "GitHub", "token · gh", section="Go to"),
             Item("settings", "Settings", "providers · AI", section="Go to"),
             Item("help", "Help", "keys · commands", section="Go to"),
         ], selected=selected, footer=f"{BACK_HINT} · ctrl+q quit"))
@@ -283,7 +300,8 @@ async def main_menu(app) -> None:
         if choice == "help":
             await app.ask(HelpScreen(app.settings))
             continue
-        handler = {"chat": chat_menu, "projects": projects_menu, "settings": settings_menu}[choice]
+        handler = {"chat": chat_menu, "projects": projects_menu, "github": github_menu,
+                   "settings": settings_menu}[choice]
         if await handler(app):
             return
 
@@ -326,6 +344,81 @@ async def chat_menu(app) -> bool:
             return app.new_chat()
         if await session_actions(app, choice):
             return True
+
+
+# -- github ---------------------------------------------------------------------
+GITHUB_HELP = (
+    "Lets the agent read and change GitHub: the REST API (github_get, github_api) and the gh program. "
+    "Create a token at github.com/settings/tokens (classic: tick repo; fine-grained: choose the "
+    "repositories). Reading public data works without one. Pushing code uses the shell tool and "
+    "needs the switch below.")
+
+
+async def github_menu(app) -> bool:
+    selected = None
+    while True:
+        token = app.secrets.get("github")
+        gh = shutil.which("gh")
+        shell = app.settings.github_shell
+        items = [Item("token", "Access token", mask(token)),
+                 Item("check", "Check connection", section="Account")]
+        if gh:
+            items.append(Item("import", "Use the token from gh", "gh auth token"))
+        items.append(Item("shell", "Shell commands may use it", "ON" if shell else "OFF",
+                          help="ON: git push/pull work inside shell commands, but every shell command can then "
+                               "read the token. OFF (default): only github_get, github_api and gh use it."))
+        if token:
+            items.append(Item("forget", "Remove token", section=" "))
+        footer = f"GitHub CLI: {'found' if gh else 'not installed (pkg install gh)'} · esc back"
+        choice = await app.ask(Menu("GitHub", items, selected=selected, search=False, body=GITHUB_HELP,
+                                    footer=footer))
+        if choice is None:
+            return False
+        selected = choice
+        if choice == "token":
+            await set_github_token(app)
+        elif choice == "check":
+            await check_github(app)
+        elif choice == "import":
+            imported = await busy(app, "Asking gh for its token…", github_tool.token_from_gh())
+            if imported:
+                app.secrets.set("github", imported)
+                await check_github(app)
+        elif choice == "shell":
+            app.update_settings(github_shell=not shell)
+        elif choice == "forget" and await confirm(app, "Remove the GitHub token?", "Remove"):
+            app.secrets.delete("github")
+
+
+async def set_github_token(app) -> None:
+    saved = []
+
+    def validate(values):
+        token = values["token"].strip()
+        if not github_tool.valid_token(token):
+            return "That does not look like a token (no spaces, at least 20 characters)."
+        try:
+            app.secrets.set("github", token)
+        except OSError as error:
+            return str(error)
+        saved.append(token)
+
+    await app.ask(Form("GitHub token", [Field("token", "Access token", password=True,
+                                              placeholder="ghp_… or github_pat_…")],
+                       validate=validate, submit="Save"))
+    if saved:
+        await check_github(app)
+
+
+async def check_github(app) -> None:
+    token = app.secrets.get("github")
+    if not token:
+        app.warn("Add a token first.")
+        return
+    result = await busy(app, "Asking GitHub who this token belongs to…",
+                        github_tool.whoami(token, app.registry.client.transport), "Checking GitHub")
+    if result:
+        await app.ask(Menu("GitHub", [Item("ok", "OK")], search=False, body=result))
 
 
 # -- projects -------------------------------------------------------------------
@@ -371,7 +464,9 @@ async def project_menu(app, project_id: str) -> bool:
         if project is None:
             return False
         choice = await app.ask(Menu(project.name, [
-            Item("sessions", "Sessions"), Item("files", "Files"), Item("delete", "Delete Project")],
+            Item("sessions", "Sessions"), Item("files", "Files"),
+            Item("custom", "Custom Instruction", "set" if project.instructions.strip() else "empty"),
+            Item("delete", "Delete Project")],
             selected=selected, body=project.description or None, footer=project.path, search=False))
         if choice is None:
             return False
@@ -383,8 +478,21 @@ async def project_menu(app, project_id: str) -> bool:
                 await files_menu(app, Path(project.path), project.name)
             else:
                 app.warn(f"The folder no longer exists: {project.path}")
+        if choice == "custom":
+            await custom_instruction(app, project)
         if choice == "delete" and await delete_project_menu(app, project):
             return False
+
+
+async def custom_instruction(app, project) -> None:
+    """Instructions given to the agent in every chat of this project, kept in ZeroCode."""
+    text = await app.ask(TextEdit(
+        "Custom Instruction", project.instructions,
+        "Sent to the agent in every chat of this project, after AGENTS.md. Applies from the next message."))
+    if text is not None and text != project.instructions:
+        app.store.set_project_instructions(project.id, text.strip())
+        app.notify("Custom Instruction saved." if text.strip() else "Custom Instruction cleared.",
+                   markup=False)
 
 
 async def sessions_menu(app, project) -> bool:

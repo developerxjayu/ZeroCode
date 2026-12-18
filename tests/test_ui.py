@@ -109,7 +109,7 @@ async def test_menu_navigation_and_escape(project):
     async with app.run_test() as pilot:
         await pilot.press("ctrl+p")
         await popup(pilot, "Menu")
-        await pilot.press("down", "down", "enter")  # Settings
+        await pilot.press("down", "down", "down", "enter")  # Settings (after Chat, Projects, GitHub)
         await popup(pilot, "Settings")
         await pilot.press("down", "enter")  # AI Config
         await popup(pilot, "AI Config")

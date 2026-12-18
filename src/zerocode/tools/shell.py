@@ -169,6 +169,11 @@ class ShellTool(Tool):
             timeout = min(args["timeout"], timeout)
         env = {k: v for k, v in os.environ.items() if not k.startswith("ZEROCODE_")}
         env.update(PAGER="cat", GIT_PAGER="cat", TERM="dumb", GIT_TERMINAL_PROMPT="0")
+        if ctx.github_shell and ctx.github_token:  # git push/pull and gh work as the signed-in user
+            from .github import git_credentials
+
+            env["GH_TOKEN"] = ctx.github_token
+            git_credentials(env)
         shell = shutil.which("bash") or shutil.which("sh") or "/system/bin/sh"
         try:
             process = await asyncio.create_subprocess_exec(

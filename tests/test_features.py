@@ -300,14 +300,14 @@ async def test_model_choice_shows_supported_levels(project):
         assert str(chip.render()) == "high" and chip.has_class("on")
 
 
-async def test_help_is_the_fourth_menu_entry(project):
+async def test_menu_order_ends_with_settings_and_help(project):
     app = make_app(project)
     async with app.run_test(size=(60, 24)) as pilot:
         await pilot.press("ctrl+p")
         await popup(pilot, "Menu")
         options = app.screen.query_one(OptionList)
         ids = [options.get_option_at_index(i).id for i in range(options.option_count)]
-        assert [i for i in ids if i] == ["chat", "projects", "settings", "help"]
+        assert [i for i in ids if i] == ["chat", "projects", "github", "settings", "help"]
         await select(pilot, "help")
         await until(pilot, lambda: isinstance(app.screen, HelpScreen), "help")
         text = " ".join(str(w.render()) for w in app.screen.query(Static))

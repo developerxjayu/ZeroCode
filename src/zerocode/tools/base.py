@@ -34,6 +34,9 @@ class ToolContext:
     tavily_key: str = ""
     redact: Callable[[str], str] = str  # strips saved API keys from anything sent out
     transport: object = None  # tests inject a mock HTTP transport
+    github_token: str = ""  # sent only to api.github.com and gh; never shown to the model
+    github_shell: bool = False  # also let shell commands use it (git push, gh)
+    ask: Callable[[str, list], Awaitable[str | None]] | None = None  # the question tool's way to the user
 
     def resolve(self, raw: str) -> Path:
         """Turn a model-supplied path into an absolute one.

@@ -34,6 +34,7 @@ MIGRATIONS = [
         kind TEXT NOT NULL, data TEXT NOT NULL, created REAL NOT NULL);
     CREATE INDEX idx_messages_session ON messages(session_id, seq);
     """,
+    "ALTER TABLE projects ADD COLUMN instructions TEXT NOT NULL DEFAULT '';",
 ]
 
 
@@ -60,6 +61,7 @@ class Project:
     created: float
     updated: float
     adopted: int = 0  # the folder existed before the project was added
+    instructions: str = ""  # custom instructions the user wrote for this project
 
 
 @dataclass
@@ -201,9 +203,13 @@ class Store:
     def add_project(self, name: str, description: str, path: str, adopted: bool = False) -> Project:
         now = time.time()
         project = Project(new_id(), name, description, path, now, now, int(adopted))
-        self._execute("INSERT INTO projects VALUES (?,?,?,?,?,?,?)",
+        self._execute("INSERT INTO projects (id, name, description, path, created, updated, adopted) "
+                      "VALUES (?,?,?,?,?,?,?)",
                       (project.id, name, description, path, now, now, int(adopted)))
         return project
+
+    def set_project_instructions(self, project_id: str, text: str) -> None:
+        self._execute("UPDATE projects SET instructions=? WHERE id=?", (text, project_id))
 
     def projects(self) -> list[Project]:
         return [Project(**dict(r)) for r in self._execute("SELECT * FROM projects ORDER BY updated DESC")]
