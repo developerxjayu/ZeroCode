@@ -500,6 +500,13 @@ def clean_login_folder(directory) -> None:
         shutil.rmtree(folder, ignore_errors=True)
 
 
+async def _exited(process) -> None:
+    """Wait for the process itself to exit. process.wait() can wait for the output pipe to close as well
+    (before Python 3.12), and a helper that gh started may keep that open."""
+    while process.returncode is None:
+        await asyncio.sleep(0.1)
+
+
 async def browser_login(folder: Path, on_code) -> str:
     """Log in with gh's browser (device) flow and return the token.
 
@@ -534,7 +541,7 @@ async def browser_login(folder: Path, on_code) -> str:
                     await on_code(found.group(1), LOGIN_URL)
 
         reader = asyncio.ensure_future(read())
-        waiter = asyncio.ensure_future(process.wait())
+        waiter = asyncio.ensure_future(_exited(process))
         try:
             # Done when gh exits; a failure while reading ends it early. Not waiting for the output
             # pipe to close: a helper gh started could keep it open.

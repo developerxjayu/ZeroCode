@@ -147,7 +147,7 @@ import os  # noqa: E402
 import stat  # noqa: E402
 
 import httpx  # noqa: E402
-from test_round4 import TOKEN, fake_gh, github_ok, needs, plain  # noqa: E402
+from test_round4 import SH, TOKEN, fake_gh, github_ok, needs, plain  # noqa: E402
 from test_ui import popup, select  # noqa: E402
 from textual.widgets import Button, OptionList, Static  # noqa: E402
 
@@ -650,7 +650,7 @@ async def test_the_code_is_shown_before_a_slow_clipboard_helper_and_the_helper_i
     login_gh(tmp_path, monkeypatch)
     pid_file = tmp_path / "helper.pid"
     helper = tmp_path / "bin" / "termux-clipboard-set"
-    helper.write_text(f"#!{os.environ.get('SH') or '/bin/sh'}\necho $$ > {pid_file}\nsleep 30\n")
+    helper.write_text(f"#!{SH}\necho $$ > {pid_file}\nsleep 30\n")
     helper.chmod(0o755)
     app = make_app(project)
     async with app.run_test(size=(80, 34)) as pilot:
@@ -674,7 +674,7 @@ async def test_the_code_is_shown_before_a_slow_clipboard_helper_and_the_helper_i
 async def test_run_quiet_stops_a_helper_that_hangs(tmp_path):
     pid_file = tmp_path / "pid"
     script = tmp_path / "hang"
-    script.write_text(f"#!{os.environ.get('SH') or '/bin/sh'}\necho $$ > {pid_file}\nsleep 30\n")
+    script.write_text(f"#!{SH}\necho $$ > {pid_file}\nsleep 30\n")
     script.chmod(0o755)
     assert await gh.run_quiet([str(script)], timeout=0.5) is False
     pid = int(pid_file.read_text())
