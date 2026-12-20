@@ -117,7 +117,7 @@ MAX_CUSTOM = 8_000
 
 
 def system_prompt(mode: str, root: Path, data_dir: Path, description: str = "",
-                  subagent: str | None = None, custom: str = "") -> str:
+                  subagent: str | None = None, custom: str = "", repo: str = "") -> str:
     parts = [BASE, SUBAGENTS[subagent] if subagent else MODE_PROMPTS.get(mode, ASK),
              environment(root, data_dir)]
     if is_termux():
@@ -125,6 +125,9 @@ def system_prompt(mode: str, root: Path, data_dir: Path, description: str = "",
                      "live under $PREFIX.")
     if description:
         parts.append(f"Project description: {description}")
+    if repo and not subagent:
+        parts.append(f"This project's GitHub repository is {repo} (from the git remote \"origin\"). "
+                     "Use it when the user says \"the repo\" or \"this repository\" for GitHub tools.")
     instructions = project_instructions(root, data_dir)
     if instructions:
         parts.append(instructions)

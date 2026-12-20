@@ -166,15 +166,19 @@ PERMISSIONS = {
     "destructive": ("Potentially destructive commands", "ask"),
     "github_read": ("Read GitHub (issues, PRs, repos)", "allow"),
     "github_write": ("Change GitHub (create, edit, merge)", "ask"),
+    "github_delete": ("Delete on GitHub", "ask"),
     "search": ("Search the web", "allow"),
     "fetch": ("Fetch web pages", "ask"),
     "local": ("Fetch local network addresses", "ask"),
 }
 
 
+# Never blanket-approved: they ask every time, or are denied.
+ALWAYS_ASK = ("destructive", "github_delete")
+
+
 def permission_choices(category: str) -> tuple:
-    # Destructive commands can never be blanket-approved.
-    return ("ask", "deny") if category == "destructive" else PERMISSION_VALUES
+    return ("ask", "deny") if category in ALWAYS_ASK else PERMISSION_VALUES
 
 
 def load_permissions(data: dict | None) -> dict[str, str]:
@@ -182,6 +186,8 @@ def load_permissions(data: dict | None) -> dict[str, str]:
     for name, value in (data or {}).items():
         if name in result and value in permission_choices(name):
             result[name] = value
+    if data and "github_delete" not in data and data.get("destructive") == "deny":
+        result["github_delete"] = "deny"  # settings from before it existed: a Deny on deletes still holds
     return result
 
 

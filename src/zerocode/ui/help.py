@@ -25,14 +25,14 @@ KEYS = (
     ("ctrl+o", "choose a model"),
     ("ctrl+t", "choose the thinking level"),
     ("ctrl+e", "show or hide the latest agent steps"),
-    ("ctrl+n", "new chat"),
+    ("ctrl+n", "new chat (the + in the top bar does the same)"),
     ("ctrl+q", "quit"),
     ("esc", "close a popup or go back"),
 )
 MENU = (
     ("Chat", "new chat, resume or delete earlier ones"),
     ("Projects", "create projects, their sessions, files, editor and Custom Instruction"),
-    ("GitHub", "access token, check the connection, import it from gh, shell access to it"),
+    ("GitHub", "your profile, Connect (browser login or token), GitHub permissions, shell access to the token"),
     ("Settings", "providers, AI Config, default model and agent, permissions, web search, general, "
                  "hard reset"),
     ("Help", "this page"),
@@ -91,9 +91,10 @@ class HelpScreen(Popup):
             ("Ask", "read-only: explains and searches, changes nothing"),
             ("Goal", "never asks, retries without limit, works until done or stopped. Tap the mode "
                      "name to choose it. Settings set to Deny still apply.")))
-        yield "Continue", Text(
-            "When the agent stops before finishing (you stopped it, retries ran out or the step "
-            "limit was reached), ▶ Continue appears beside the input. Or just type what to do next.")
+        yield "Button beside the input", Text(
+            "↑ sends. ▶ Continue shows when the agent stopped early and the box is empty; typing turns "
+            "it into ↑. While the agent works it is ↳ Follow up (queued, sent when the run finishes) "
+            "or ■ Stop. The top bar has a tab per chat of this project, and + for a new one.")
         yield "Files and images", Text(
             "When the model accepts images, + appears beside the input. Choose from the phone "
             "(needs the Termux:API app and pkg install termux-api) or enter a path. Copies are kept "

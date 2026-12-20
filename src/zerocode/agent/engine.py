@@ -18,7 +18,7 @@ from ..providers.base import sees_images
 from ..providers.client import with_retries
 from ..secrets import mask
 from ..storage import Session, Store, StorageError
-from ..tools import ToolContext, ToolError, ToolResult, tools_for
+from ..tools import ToolContext, ToolError, ToolResult, github, tools_for
 from ..unicode import clean, scrub
 from . import context, prompts
 from .permissions import Approver, PermissionRequest, Permissions
@@ -269,7 +269,8 @@ class Agent:
         project = self.store.project(run.session.project_id)
         system = prompts.system_prompt(run.mode, run.ctx.root, run.ctx.data_dir,
                                        project.description if project else "",
-                                       custom=project.instructions if project else "")
+                                       custom=project.instructions if project else "",
+                                       repo=github.detect_repo(run.ctx.root))
         if last:
             system += ("\n\nYou have reached the step limit. Do not call tools. Summarise what was done, "
                        "what was verified, and what remains.")

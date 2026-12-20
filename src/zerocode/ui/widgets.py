@@ -6,7 +6,7 @@ from rich.syntax import Syntax
 from rich.text import Text
 from textual import events
 from textual.binding import Binding
-from textual.containers import Vertical, VerticalScroll
+from textual.containers import Horizontal, HorizontalScroll, Vertical, VerticalScroll
 from textual.content import Content
 from textual.message import Message
 from textual.widgets import Collapsible, Static, TextArea
@@ -76,6 +76,43 @@ class Chip(Static):
     def on_click(self, event: events.Click) -> None:
         event.stop()
         self.post_message(self.Pressed(self.id))
+
+
+class TabBar(Horizontal):
+    """Tabs for the sessions of the current project, and a + that starts a new one."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.signature: tuple = ()
+        self.mapping: dict[str, str] = {}
+        self._count = 0
+
+    def compose(self):
+        yield HorizontalScroll(id="tab-list")
+        yield Chip("+", id="new-tab", markup=False)
+
+    def show(self, tabs: list[tuple[str, str, bool]]) -> dict[str, str]:
+        """Draw (session id, label, active) tabs; returns {widget id: session id}. Unchanged tabs are kept."""
+        signature = tuple(tabs)
+        if signature == self.signature:
+            return self.mapping
+        self.signature = signature
+        holder = self.query_one("#tab-list")
+        holder.remove_children()
+        ids, widgets, active = {}, [], None
+        for session_id, text, is_active in tabs:
+            self._count += 1
+            name = f"tab-{self._count}"
+            ids[name] = session_id
+            tab = Chip(text, id=name, classes="tab active" if is_active else "tab", markup=False)
+            widgets.append(tab)
+            if is_active:
+                active = tab
+        holder.mount_all(widgets)
+        if active is not None:
+            self.call_after_refresh(holder.scroll_to_widget, active)
+        self.mapping = ids
+        return ids
 
 
 class UserMessage(Static):

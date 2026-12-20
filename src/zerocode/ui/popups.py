@@ -105,8 +105,10 @@ class Menu(Popup):
     ]
 
     def __init__(self, title: str, items: list[Item], selected: str | None = None,
-                 body=None, search: bool = True, footer: str = "", guard: float = 0.0):
+                 body=None, search: bool = True, footer: str = "", guard: float = 0.0,
+                 button: tuple[str, str] | None = None):
         super().__init__()
+        self.button = button  # (label, key): a wide white button under the list
         self.title_text = title
         self.items = items
         self.selected = selected
@@ -125,7 +127,14 @@ class Menu(Popup):
             if self.search:
                 yield Input(placeholder="Search", classes="popup-search")
             yield OptionList(classes="popup-list")
+            if self.button:
+                yield Button(self.button[0], id="menu-button", classes="connect-button", compact=True)
             yield Static(self.footer, classes="popup-help", markup=False)
+
+    @on(Button.Pressed, "#menu-button")
+    def _button(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.dismiss(self.button[1])
 
     def on_mount(self) -> None:
         self._opened = time.monotonic()
@@ -139,6 +148,8 @@ class Menu(Popup):
         fixed = [self.query_one(".popup-head"), self.query_one(".popup-help")]
         if self.search:
             fixed.append(self.query_one(".popup-search"))
+        if self.button:
+            fixed.append(self.query_one("#menu-button"))
         listing = self.query_one(OptionList)
         if self.body is None:
             self.fit_height(listing, fixed)
@@ -244,6 +255,66 @@ class Menu(Popup):
         item = next((i for i in self.items if i.key == event.option.id), None)
         self.query_one(".popup-help", Static).update(item.help if item and item.help else self.footer)
         self.call_after_refresh(self.refit)
+
+
+class LoginPopup(Popup):
+    """Shows GitHub's one-time code with buttons to open the browser and copy the code.
+
+    ``opener`` and ``copier`` are coroutine functions returning a short status line.
+    It is dismissed by whoever runs the login (with the outcome), or by Esc (None).
+    """
+
+    def __init__(self, opener, copier):
+        super().__init__()
+        self.opener, self.copier = opener, copier
+        self.code = ""
+        self._shown: tuple | None = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="popup-box"):
+            yield self.header("Connect GitHub")
+            yield Static("Starting the login…", id="login-status", classes="popup-help", markup=False)
+            yield Static("", id="login-code", markup=False)
+            yield Static("", id="login-url", classes="popup-help", markup=False)
+            with Horizontal(classes="login-buttons"):
+                yield Button("Open browser", id="open", classes="connect-button", compact=True, disabled=True)
+                yield Button("Copy code", id="copy", compact=True, disabled=True)
+            yield Static("esc cancels", classes="popup-help login-foot", markup=False)
+
+    def on_mount(self) -> None:
+        self.set_class(self.size.height < 20, "tight")  # a phone held sideways
+        if self._shown:  # the code arrived before this screen was ready
+            self.set_code(*self._shown)
+
+    def on_resize(self, event) -> None:
+        self.set_class(event.size.height < 20, "tight")
+
+    def set_code(self, code: str, url: str, note: str = "") -> None:
+        self.code, self._shown = code, (code, url, note)
+        if not self.is_attached or not self.query("#login-status"):
+            return
+        self.query_one("#login-status", Static).update(
+            "Copy this code, open GitHub in your browser, paste it there and approve. "
+            "This screen closes by itself when you are done." + (f"\n{note}" if note else ""))
+        self.query_one("#login-code", Static).update(code)
+        self.query_one("#login-url", Static).update(url)
+        for name in ("#open", "#copy"):
+            self.query_one(name, Button).disabled = False
+        self.query_one("#open", Button).focus()
+
+    def say(self, text: str) -> None:
+        if self.is_attached:
+            self.query_one("#login-status", Static).update(text)
+
+    @on(Button.Pressed)
+    def _pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        job = self.opener if event.button.id == "open" else self.copier
+
+        async def run() -> None:
+            self.say(await job(self.code))
+
+        self.run_worker(run(), exit_on_error=False)
 
 
 class Checklist(Menu):

@@ -7,6 +7,7 @@ is finished and every popup should close.
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import shutil
 from pathlib import Path
@@ -27,7 +28,7 @@ from ..tools import github as github_tool
 from ..tools import web
 from .editor import EditorScreen
 from .help import HelpScreen
-from .popups import Busy, Checklist, Field, Form, Item, Menu, TextEdit
+from .popups import Busy, Checklist, Field, Form, Item, LoginPopup, Menu, TextEdit
 from .text import reveal, sanitize, shorten
 
 BACK_HINT = "↑↓ move · enter select · esc back"
@@ -347,47 +348,190 @@ async def chat_menu(app) -> bool:
 
 
 # -- github ---------------------------------------------------------------------
-GITHUB_HELP = (
-    "Lets the agent read and change GitHub: the REST API (github_get, github_api) and the gh program. "
-    "Create a token at github.com/settings/tokens (classic: tick repo; fine-grained: choose the "
-    "repositories). Reading public data works without one. Pushing code uses the shell tool and "
-    "needs the switch below.")
+GITHUB_INTRO = (
+    "Connect GitHub so the agent can work with your repositories: read code and issues, open pull "
+    "requests, comment, and manage releases and Actions. Reading public data works without "
+    "connecting. Anything that changes GitHub asks you first (Permissions below).")
+CONNECT_HELP = (
+    "Browser login is the easiest: ZeroCode starts it for you, shows a code, and you approve it on "
+    "github.com. It needs the GitHub CLI (pkg install gh). Or paste an access token you created "
+    "yourself.")
+VIA = {"browser": "browser login", "token": "an access token", "gh": "the gh login"}
+
+
+def profile_text(app, token: str, info: dict | None) -> str:
+    if not token:
+        return GITHUB_INTRO
+    if not info:
+        return (f"A token ({mask(token)}) is saved, but GitHub did not return your profile (see the "
+                "message). If it was rejected, disconnect and connect again; otherwise use Refresh.")
+    lines = [f"{info['name']} (@{info['login']})" if info["name"] else f"@{info['login']}"]
+    if info["bio"]:
+        lines.append(shorten(info["bio"].replace("\n", " "), 120))
+    extra = " · ".join(filter(None, [info["company"], info["location"]]))
+    if extra:
+        lines.append(extra)
+    stats = []
+    if info["repos"] is not None:
+        stats.append(f"{info['repos']} public repos")
+    if info["followers"] is not None:
+        stats.append(f"{info['followers']} followers")
+    if info["plan"]:
+        stats.append(f"{info['plan'].title()} plan")
+    if stats:
+        lines.append(" · ".join(stats))
+    via = VIA.get(app.store.get("github_via", ""), "")
+    lines.append(f"Signed in with {via or 'a token'} ({mask(token)})")
+    if info["scopes"] is not None:
+        lines.append("Access: " + (info["scopes"] or "none"))
+    else:
+        lines.append("Access: fine-grained token (limited to the repositories you chose)")
+    repo = github_tool.detect_repo(app.workdir)
+    if repo:
+        lines.append(f"Project repository: {repo}")
+    return sanitize("\n".join(lines))
+
+
+async def load_profile(app, token: str) -> None:
+    app.github_info = await busy(app, "Loading your GitHub profile…",
+                                 github_tool.profile(token, app.registry.client.transport), "GitHub")
 
 
 async def github_menu(app) -> bool:
-    selected = None
+    selected, tried = None, False
     while True:
         token = app.secrets.get("github")
-        gh = shutil.which("gh")
-        shell = app.settings.github_shell
-        items = [Item("token", "Access token", mask(token)),
-                 Item("check", "Check connection", section="Account")]
-        if gh:
-            items.append(Item("import", "Use the token from gh", "gh auth token"))
-        items.append(Item("shell", "Shell commands may use it", "ON" if shell else "OFF",
-                          help="ON: git push/pull work inside shell commands, but every shell command can then "
-                               "read the token. OFF (default): only github_get, github_api and gh use it."))
+        if not token:
+            app.github_info, tried = None, False
+        elif app.github_info is None and not tried:
+            tried = True
+            await load_profile(app, token)
+        policy = app.settings.permissions
+        items = [Item("permissions", "Permissions",
+                      f"read {policy['github_read']} · change {policy['github_write']}")]
         if token:
-            items.append(Item("forget", "Remove token", section=" "))
-        footer = f"GitHub CLI: {'found' if gh else 'not installed (pkg install gh)'} · esc back"
-        choice = await app.ask(Menu("GitHub", items, selected=selected, search=False, body=GITHUB_HELP,
-                                    footer=footer))
+            items.append(Item("refresh", "Refresh profile"))
+        footer = f"GitHub CLI: {'found' if shutil.which('gh') else 'not installed (pkg install gh)'} · esc back"
+        choice = await app.ask(Menu(
+            "GitHub", items, selected=selected, search=False, body=profile_text(app, token, app.github_info),
+            footer=footer, button=("Disconnect", "disconnect") if token else ("Connect", "connect")))
         if choice is None:
             return False
         selected = choice
-        if choice == "token":
-            await set_github_token(app)
-        elif choice == "check":
-            await check_github(app)
-        elif choice == "import":
-            imported = await busy(app, "Asking gh for its token…", github_tool.token_from_gh())
-            if imported:
-                app.secrets.set("github", imported)
-                await check_github(app)
-        elif choice == "shell":
-            app.update_settings(github_shell=not shell)
-        elif choice == "forget" and await confirm(app, "Remove the GitHub token?", "Remove"):
+        if choice == "permissions":
+            await github_permissions(app)
+        elif choice == "refresh":
+            if token:
+                await load_profile(app, token)
+        elif choice == "connect":
+            await connect_github(app)
+            tried = False
+        elif choice == "disconnect" and await confirm(
+                app, "Disconnect GitHub?", "Disconnect",
+                "The token is removed from ZeroCode. To revoke it on GitHub too, remove the app or "
+                "token at github.com/settings/applications (or /settings/tokens)."):
             app.secrets.delete("github")
+            app.store.set("github_via", "")
+            app.github_info = None
+
+
+SHELL_TOKEN_HELP = (
+    "ON: git push and pull work inside shell commands, but every shell command (and any script it "
+    "runs) can then read your token and send it anywhere. Use a fine-grained token limited to the "
+    "repositories you need. OFF: only the GitHub tools use the token.")
+
+
+async def github_permissions(app) -> None:
+    selected = None
+    while True:
+        policy = app.settings.permissions
+        shell = app.settings.github_shell
+        items = [Item(name, config.PERMISSIONS[name][0], policy[name].upper())
+                 for name in ("github_read", "github_write", "github_delete")]
+        items.append(Item("shell", "Shell commands may use the token", "ON" if shell else "OFF",
+                          section="Git in the shell", help=SHELL_TOKEN_HELP))
+        choice = await app.ask(Menu(
+            "GitHub permissions", items, selected=selected, search=False,
+            footer="enter cycles allow → ask → deny (delete: ask → deny). In Goal mode nothing asks."))
+        if choice is None:
+            return
+        selected = choice
+        if choice == "shell":
+            app.update_settings(github_shell=not shell)
+            continue
+        values = config.permission_choices(choice)
+        policy[choice] = values[(values.index(policy[choice]) + 1) % len(values)]
+        app.update_settings(permissions=policy)
+
+
+async def connect_github(app) -> None:
+    items = [Item("browser", "Browser login", "recommended"), Item("token", "Access token", "paste one")]
+    if shutil.which("gh"):
+        items.append(Item("gh", "Use my gh login", "gh auth token"))
+    choice = await app.ask(Menu("Connect GitHub", items, search=False, body=CONNECT_HELP, footer=BACK_HINT))
+    if choice == "browser":
+        await browser_connect(app)
+    elif choice == "token":
+        await set_github_token(app)
+    elif choice == "gh":
+        imported = await busy(app, "Asking gh for its token…", github_tool.token_from_gh())
+        if imported:
+            save_github_token(app, imported, "gh")
+
+
+def save_github_token(app, token: str, via: str) -> None:
+    app.secrets.set("github", token)
+    app.store.set("github_via", via)
+    app.github_info = None
+
+
+async def browser_connect(app) -> None:
+    """GitHub's device login, run by gh with every question answered for the user."""
+    folder = data_dir() / "gh-login"
+
+    async def opener(code: str) -> str:
+        if await github_tool.open_login_page():
+            return "Opened your browser. Paste the code there and approve."
+        return "Could not open a browser from here. Open github.com/login/device yourself."
+
+    async def copier(code: str) -> str:
+        app.copy_to_clipboard(code)  # the terminal's clipboard, where it supports one
+        if await github_tool.copy_to_clipboard(code):
+            return "Code copied."
+        return "Copy requested. If nothing was copied, select the code and copy it by hand."
+
+    popup = LoginPopup(opener, copier)
+
+    async def on_code(code: str, url: str) -> None:
+        popup.set_code(code, url)  # show it at once; copying can be slow without Termux:API
+        if await github_tool.copy_to_clipboard(code):
+            popup.set_code(code, url, "The code is already copied.")
+
+    async def work() -> None:
+        try:
+            token = await github_tool.browser_login(folder, on_code)
+            outcome = ("ok", token)
+        except ProviderError as error:
+            outcome = ("error", error.message)
+        except Exception as error:  # never leave the popup waiting on a login that has failed
+            outcome = ("error", f"The login failed ({type(error).__name__}).")
+        if popup.is_attached:
+            popup.dismiss(outcome)
+
+    job = asyncio.create_task(work())
+    try:
+        outcome = await app.ask(popup)
+    finally:
+        job.cancel()
+        await asyncio.gather(job, return_exceptions=True)
+    if outcome is None:
+        return
+    kind, value = outcome
+    if kind == "ok" and github_tool.valid_token(value):
+        save_github_token(app, value, "browser")
+        app.notify("Connected to GitHub.", markup=False)
+    else:
+        app.warn(value if kind == "error" else "GitHub did not return a usable token.")
 
 
 async def set_github_token(app) -> None:
@@ -398,7 +542,7 @@ async def set_github_token(app) -> None:
         if not github_tool.valid_token(token):
             return "That does not look like a token (no spaces, at least 20 characters)."
         try:
-            app.secrets.set("github", token)
+            save_github_token(app, token, "token")
         except OSError as error:
             return str(error)
         saved.append(token)
@@ -406,19 +550,6 @@ async def set_github_token(app) -> None:
     await app.ask(Form("GitHub token", [Field("token", "Access token", password=True,
                                               placeholder="ghp_… or github_pat_…")],
                        validate=validate, submit="Save"))
-    if saved:
-        await check_github(app)
-
-
-async def check_github(app) -> None:
-    token = app.secrets.get("github")
-    if not token:
-        app.warn("Add a token first.")
-        return
-    result = await busy(app, "Asking GitHub who this token belongs to…",
-                        github_tool.whoami(token, app.registry.client.transport), "Checking GitHub")
-    if result:
-        await app.ask(Menu("GitHub", [Item("ok", "OK")], search=False, body=result))
 
 
 # -- projects -------------------------------------------------------------------
@@ -674,9 +805,9 @@ async def permissions_menu(app) -> None:
     while True:
         policy = app.settings.permissions
         items = [Item(name, label, policy[name].upper())
-                 for name, (label, _) in config.PERMISSIONS.items()]
+                 for name, (label, _) in config.PERMISSIONS.items() if not name.startswith("github")]
         choice = await app.ask(Menu("Permissions", items, selected=selected,
-                                    footer="enter cycles allow → ask → deny"))
+                                    footer="enter cycles allow → ask → deny · GitHub: see its menu"))
         if choice is None:
             return
         selected = choice

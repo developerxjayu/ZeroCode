@@ -97,7 +97,7 @@ class _GithubApi(Tool):
             return [("github_read", f"{method} {path}")]
         needs = [("github_write", f"{method} {path}")]
         if method == "DELETE":
-            needs.append(("destructive", f"DELETE {path}"))
+            needs.append(("github_delete", f"DELETE {path}"))
         return needs
 
     async def run(self, args, ctx):
@@ -314,7 +314,7 @@ def classify_gh(args: list, ctx: ToolContext) -> list[tuple[str, str]]:
             return [("github_read", detail)] + extra
         needs = [("github_write", detail)]
         if method == "DELETE" or unknown:
-            needs.append(("destructive", detail))
+            needs.append(("github_delete", detail))
         return needs + extra
     if group in ("search", "status") or verb in READ_VERBS:
         return [("github_read", detail)] + extra
@@ -328,7 +328,7 @@ def classify_gh(args: list, ctx: ToolContext) -> list[tuple[str, str]]:
         return needs
     needs = [("github_write", detail)]
     if any(p in DESTRUCTIVE_VERBS or p.startswith("delete") for p in positional[1:3]):
-        needs.append(("destructive", detail))
+        needs.append(("github_delete", detail))
     return needs + extra
 
 
@@ -400,8 +400,8 @@ class GhTool(Tool):
 
 
 # -- used by the GitHub menu ---------------------------------------------------------
-async def whoami(token: str, transport=None) -> str:
-    """Ask GitHub who the token belongs to. Raises ProviderError with a readable reason."""
+async def profile(token: str, transport=None) -> dict:
+    """Who the token belongs to. Raises ProviderError with a readable reason."""
     from ..providers.base import ProviderError
 
     try:
@@ -416,26 +416,200 @@ async def whoami(token: str, transport=None) -> str:
     if response.status_code != 200:
         raise ProviderError("server", f"GitHub answered {response.status_code}.")
     try:
-        login = response.json().get("login") or "?"
+        data = response.json()
     except ValueError:
-        login = "?"
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
     scopes = response.headers.get("x-oauth-scopes")
-    kind = ("scopes: " + (scopes or "none")) if scopes is not None else "fine-grained token"
-    return f"Signed in as {login} ({kind}). Rate limit left: {response.headers.get('x-ratelimit-remaining', '?')}."
+    plan = data.get("plan") if isinstance(data.get("plan"), dict) else {}
+    return {"login": str(data.get("login") or "?"), "name": str(data.get("name") or ""),
+            "bio": str(data.get("bio") or ""), "company": str(data.get("company") or ""),
+            "location": str(data.get("location") or ""), "repos": data.get("public_repos"),
+            "followers": data.get("followers"), "plan": str(plan.get("name") or ""),
+            "scopes": scopes, "rate": response.headers.get("x-ratelimit-remaining")}
 
 
-async def token_from_gh() -> str:
+async def whoami(token: str, transport=None) -> str:
+    info = await profile(token, transport)
+    kind = ("scopes: " + (info["scopes"] or "none")) if info["scopes"] is not None else "fine-grained token"
+    return f"Signed in as {info['login']} ({kind}). Rate limit left: {info['rate'] or '?'}."
+
+
+REMOTE = re.compile(r"^(?:https?://(?:[^/@\s]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)"
+                    r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+
+
+def parse_remote(url: str) -> str:
+    """OWNER/NAME for a github.com remote address, else an empty string."""
+    match = REMOTE.match(url.strip())
+    return f"{match.group(1)}/{match.group(2)}" if match else ""
+
+
+def detect_repo(root) -> str:
+    """The GitHub repository named by the project's git remote "origin" (read from .git/config)."""
+    try:
+        text = (Path(root) / ".git" / "config").read_text("utf-8", "replace")[:200_000]
+    except OSError:
+        return ""
+    in_origin = False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            in_origin = bool(re.fullmatch(r'\[remote\s+"origin"\]', line))
+        elif in_origin:
+            key, _, value = line.partition("=")
+            if key.strip() == "url":
+                return parse_remote(value)
+    return ""
+
+
+# -- browser login (the device flow, run by gh) -----------------------------------------
+LOGIN_URL = "https://github.com/login/device"
+LOGIN_SCOPES = "repo,read:org,workflow,gist"
+LOGIN_TIMEOUT = 15 * 60  # GitHub's one-time codes expire after 15 minutes
+CODE = re.compile(r"\b([A-Z0-9]{4}-[A-Z0-9]{4})\b")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def login_env(folder: Path) -> dict:
+    """gh's own settings and any git configuration it writes go to a private folder, not your files."""
+    env = github_env("")
+    env.pop("GH_TOKEN", None)
+    env.update(GH_CONFIG_DIR=str(folder / "config"), GIT_CONFIG_GLOBAL=str(folder / "gitconfig"),
+               GIT_CONFIG_NOSYSTEM="1")
+    return env
+
+
+def _login_error(output: str, code: int) -> str:
+    text = ANSI.sub("", output).lower()
+    if "expired" in text:
+        return "The code expired. Start again."
+    if "denied" in text or "cancel" in text:
+        return "Access was not granted on GitHub."
+    lines = [line.strip() for line in ANSI.sub("", output).splitlines() if line.strip()]
+    return f"gh could not log in ({lines[-1][:120]})." if lines else f"gh could not log in (exit {code})."
+
+
+def clean_login_folder(directory) -> None:
+    """Remove a login folder left behind by a crash: it may hold a second copy of the token."""
+    folder = Path(directory) / "gh-login"
+    if folder.is_symlink():
+        folder.unlink(missing_ok=True)
+    elif folder.exists():
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+async def browser_login(folder: Path, on_code) -> str:
+    """Log in with gh's browser (device) flow and return the token.
+
+    gh is given every answer as a flag, so there are no questions. ``on_code(code, url)``
+    is awaited as soon as gh shows the one-time code. Raises ProviderError.
+    """
+    from ..providers.base import ProviderError
+
+    program = shutil.which("gh")
+    if not program:
+        raise ProviderError("invalid", "The GitHub CLI is not installed. Run: pkg install gh")
+    clean_login_folder(folder.parent)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(folder, 0o700)
+    env = login_env(folder)
+    process = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            program, "auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--web",
+            "--skip-ssh-key", "--insecure-storage", "--scopes", LOGIN_SCOPES, env=env,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT, start_new_session=True, limit=1 << 20)
+        output, announced = "", False
+
+        async def read():
+            nonlocal output, announced
+            while line := await process.stdout.readline():
+                output = (output + line.decode("utf-8", "replace"))[-20_000:]
+                found = CODE.search(ANSI.sub("", output))
+                if found and not announced:
+                    announced = True
+                    await on_code(found.group(1), LOGIN_URL)
+
+        reader = asyncio.ensure_future(read())
+        waiter = asyncio.ensure_future(process.wait())
+        try:
+            # Done when gh exits; a failure while reading ends it early. Not waiting for the output
+            # pipe to close: a helper gh started could keep it open.
+            await asyncio.wait({reader, waiter}, timeout=LOGIN_TIMEOUT, return_when=asyncio.FIRST_COMPLETED)
+            if reader.done() and reader.exception() is not None:
+                raise reader.exception()
+            if not waiter.done():
+                await asyncio.wait({waiter}, timeout=30 if reader.done() else LOGIN_TIMEOUT)
+            if not waiter.done():
+                raise ProviderError("timeout", "Nobody finished the login in time. Start again.")
+            if not reader.done():  # take what gh printed last (the reason, if it failed)
+                await asyncio.wait({reader}, timeout=2)
+        finally:
+            for task in (reader, waiter):
+                task.cancel()
+            await asyncio.gather(reader, waiter, return_exceptions=True)
+        if process.returncode != 0:
+            raise ProviderError("auth", _login_error(output, process.returncode or 1))
+        return await token_from_gh(env)
+    except OSError as error:
+        raise ProviderError("invalid", f"Could not start gh: {error.strerror}") from None
+    finally:
+        if process is not None and process.returncode is None:
+            _kill_group(process)
+        shutil.rmtree(folder, ignore_errors=True)  # the token is kept by ZeroCode, not by gh
+
+
+async def run_quiet(command: list, input_text: str = "", timeout: float = 4) -> bool:
+    """Run a small helper program; True if it ran and exited with 0."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command, stdin=asyncio.subprocess.PIPE if input_text else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return False
+    try:
+        await asyncio.wait_for(process.communicate(input_text.encode() if input_text else None), timeout)
+    except asyncio.TimeoutError:  # e.g. a Termux:API helper with no Termux:API app behind it
+        _kill_group(process)
+        return False
+    except asyncio.CancelledError:
+        _kill_group(process)
+        raise
+    except OSError:
+        return False
+    return process.returncode == 0
+
+
+async def open_login_page() -> bool:
+    """Open github.com/login/device in the phone's browser (Termux:API, or Android's own am)."""
+    for command in (["termux-open-url", LOGIN_URL], ["xdg-open", LOGIN_URL],
+                    ["am", "start", "-a", "android.intent.action.VIEW", "-d", LOGIN_URL]):
+        if shutil.which(command[0]) and await run_quiet(command):
+            return True
+    return False
+
+
+async def copy_to_clipboard(text: str) -> bool:
+    """Copy with Termux:API when it is installed."""
+    return bool(shutil.which("termux-clipboard-set")) and await run_quiet(["termux-clipboard-set"], text)
+
+
+async def token_from_gh(env: dict | None = None) -> str:
     """The token the GitHub CLI is signed in with, to save in ZeroCode."""
     from ..providers.base import ProviderError
 
     program = shutil.which("gh")
     if not program:
         raise ProviderError("invalid", "The GitHub CLI is not installed (pkg install gh).")
-    env = github_env("")
-    env.pop("GH_TOKEN", None)
+    if env is None:
+        env = github_env("")
+        env.pop("GH_TOKEN", None)
     try:
         process = await asyncio.create_subprocess_exec(
-            program, "auth", "token", env=env, stdin=asyncio.subprocess.DEVNULL,
+            program, "auth", "token", "--hostname", "github.com", env=env, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         out, _ = await asyncio.wait_for(process.communicate(), 20)
     except (OSError, asyncio.TimeoutError):

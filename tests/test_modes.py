@@ -307,13 +307,13 @@ async def test_continue_appears_only_after_a_stop(project):
     app.store.save_settings(settings)
     async with app.run_test(size=(60, 30)) as pilot:
         await pilot.pause()
-        assert not button(app, "continue").display
+        assert app.action_kind() != "continue"
         await send(pilot, "do the thing")
         await finished(pilot)
-        assert app._outcome == "✗ Failed" and button(app, "continue").display
-        await pilot.click("#continue")
+        assert app._outcome == "✗ Failed" and app.action_kind() == "continue"
+        await pilot.click("#action")
         await finished(pilot)
-        assert not button(app, "continue").display
+        assert app.action_kind() != "continue"
         shown = [str(m.render()) for m in app.main.query(UserMessage)]
         assert shown == ["do the thing", "▶ Continue"]
         assert last_user(app.fake.requests[-1]).startswith(prompts.CONTINUE)
@@ -329,17 +329,17 @@ async def test_continue_after_stopping_by_hand_and_after_reopening(project):
         await until(pilot, lambda: app.running and "sleep" in app._activity, "the command")
         await pilot.press("escape", "escape")
         await finished(pilot)
-        assert button(app, "continue").display
+        assert app.action_kind() == "continue"
         session = app.session
         await pilot.press("ctrl+n")
         await pilot.pause()
-        assert not button(app, "continue").display
+        assert app.action_kind() != "continue"
         app.open_session(app.store.session(session.id))
         await pilot.pause()
-        assert button(app, "continue").display
+        assert app.action_kind() == "continue"
         await pilot.press("ctrl+r")
         await finished(pilot)
-        assert not button(app, "continue").display
+        assert app.action_kind() != "continue"
 
 
 async def test_goal_is_chosen_from_the_menu_with_a_warning_and_is_not_restored(project):

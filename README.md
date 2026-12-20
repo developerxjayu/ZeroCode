@@ -31,7 +31,7 @@ Until this branch is merged, clone with `-b feature/zerocode-agent`.
 
 | Key | Action |
 |---|---|
-| Enter | Send |
+| Enter | Send (or queue a follow-up while the agent works) |
 | Ctrl+J | New line |
 | Tab | Switch Build / Ask |
 | Ctrl+R | Continue after a stop |
@@ -100,20 +100,32 @@ Open the menu and choose **Help** for keys, tools, commands and current permissi
 
 ## GitHub
 
-The menu order is Chat, Projects, **GitHub**, Settings, Help. There you save an access token
-(*github.com/settings/tokens*; classic with `repo`, or fine-grained for chosen repositories), check
-the connection, or take the token from the `gh` program (`pkg install gh`, then `gh auth login`).
+The menu order is Chat, Projects, **GitHub**, Settings, Help. The GitHub popup shows your profile
+once connected (name, bio, repositories, the token's access and the project's repository, read from
+`git remote origin`). A white **Connect** button offers:
+
+- **Browser login** (recommended; needs `pkg install gh`): ZeroCode runs `gh auth login --web` for
+  you and answers all of gh's questions itself. It shows the one-time code with **Open browser** and
+  **Copy code** buttons; approve it on github.com and the popup closes. gh works in a private folder
+  that is deleted afterwards (also after a crash, on the next start), and the token is kept only in
+  ZeroCode's own 600-mode credentials file. Without the Termux:API app, open
+  github.com/login/device yourself and copy the code by hand.
+- **Access token**: paste one (*github.com/settings/tokens*; classic with `repo`, or fine-grained for
+  chosen repositories).
+- **Use my gh login**: take the token your own `gh` is signed in with.
 
 The agent then has `github_get` (read the REST API, also in Ask mode), `github_api` (any method)
 and `gh` (the GitHub CLI, given as a list of arguments, with no shell). Git itself (clone, commit,
-push) runs through the shell tool. *Shell commands may use it* is OFF by default; turn it ON and `git`
-and `gh` inside shell commands sign in with the token, so `git push` works. Be aware that then every
-shell command can read the token (`env`, `echo $GH_TOKEN | rev`, …) and could send it anywhere, so
-use a fine-grained token limited to the repositories you need, and only then.
+push) runs through the shell tool. *Shell commands may use the token* (GitHub → Permissions) is OFF
+by default; turn it ON and `git` and `gh` inside shell commands sign in with the token, so
+`git push` works. Be aware that then every shell command can read the token (`env`,
+`echo $GH_TOKEN | rev`, …) and could send it anywhere, so use a fine-grained token limited to the
+repositories you need, and only then.
 
-- *Read GitHub* is allowed and *Change GitHub* asks first (Settings → Permissions), showing the
-  request body. `DELETE` and commands such as `gh repo delete` are also "destructive": they ask
-  every time. Pushing is a shell command, so the *shell* setting decides.
+- GitHub → **Permissions** holds *Read GitHub* (allowed), *Change GitHub* (asks first, showing the
+  request body) and *Delete on GitHub* (asks every time, or Deny; never approved for a session).
+  They are no longer in Settings → Permissions. Pushing is a shell command, so the shell setting
+  decides.
 - The token is stored with your API keys (mode 600), is only sent to api.github.com or handed to
   `gh`, and is redacted from everything the model sees (except through shell commands when the
   setting above is ON). `gh auth`, `gh config`, `gh alias`, `gh extension` and any host other than
@@ -132,8 +144,16 @@ use a fine-grained token limited to the repositories you need, and only then.
 
 ## Continue, files and keys
 
-- **▶ Continue** appears beside the input only when a run ended early: you stopped it, retries
-  ran out or the step limit was reached. Tap it (or Ctrl+R) to carry on, or type instead.
+- The button beside the input changes with the situation: **↑** sends what you typed (Enter works
+  too); **▶ Continue** shows only when a run ended early (you stopped it, retries ran out or the
+  step limit was reached) and the box is empty, and becomes **↑** as soon as you type; while the
+  agent works it is **↳ Follow up** (queues your message, sent when the run finishes; if you stop the
+  run it returns to the text box, and tapping the *Queued* line takes it back) or **■ Stop** when
+  the box is empty. Ctrl+R still continues.
+- The **top bar** lists this project's recent chats as tabs (● working, ⚠ waiting for you, ✗ failed,
+  ■ stopped); tap one to open it, **+** starts a new chat in the same project. Unsent text is kept
+  per tab. You cannot switch while the agent works, and the bar hides on very short (landscape)
+  screens; Ctrl+N still starts a new chat.
 - **+** appears for models that accept images (from the provider's model list or the models.dev
   catalogue; if neither says, a name-based guess). *Choose from phone* uses `termux-storage-get`
   (`pkg install termux-api` and the Termux:API app); *Enter a file path* works without them.
@@ -146,7 +166,7 @@ use a fine-grained token limited to the repositories you need, and only then.
 
 ## Permissions
 
-*Settings → Permissions* sets Allow / Ask / Deny. Defaults: reading, creating and editing
+*Settings → Permissions* sets Allow / Ask / Deny (GitHub's are in the GitHub menu). Defaults: reading, creating and editing
 inside the project are allowed; shell commands, deletions, access outside the project and
 destructive commands ask first. Destructive commands can never be approved for a whole
 session.

@@ -1,6 +1,14 @@
 Screen { background: #0a0a0a; color: #e0e0e0; }
 
 /* ---- main screen ---------------------------------------------------- */
+#tabbar { height: 1; background: #101010; }
+#tab-list { width: 1fr; height: 1; scrollbar-size: 0 0; overflow-y: hidden; }
+.tab { width: auto; padding: 0 1; color: #808080; margin-right: 1; }
+.tab:hover { color: #e0e0e0; }
+.tab.active { color: #f0f0f0; background: #232323; text-style: bold; }
+#new-tab { width: 3; content-align: center middle; color: #7aa2f7; text-style: bold; }
+#new-tab:hover { text-style: bold reverse; }
+Screen.short #tabbar { display: none; }
 #top-space, #bottom-space { height: 1fr; }
 #bottom-space { height: 2fr; }
 #logo { width: 100%; height: auto; text-align: center; margin-bottom: 1; }
@@ -22,8 +30,15 @@ Screen { background: #0a0a0a; color: #e0e0e0; }
     width: 3; margin-right: 1; content-align: center middle; background: #2a2a2a;
     color: #e0e0e0; text-style: bold;
 }
-#continue { width: auto; margin-left: 1; padding: 0 1; background: #7aa2f7; color: #0a0a0a; text-style: bold; }
-#attach:hover, #continue:hover { text-style: bold reverse; }
+#action {
+    width: auto; min-width: 3; margin-left: 1; padding: 0 1; content-align: center middle;
+    background: #7aa2f7; color: #0a0a0a; text-style: bold;
+}
+#action.idle { background: #2a2a2a; color: #606060; }
+#action.stop { background: #ed8796; }
+#action.follow { background: #f5a97f; }
+#attach:hover, #action:hover { text-style: bold reverse; }
+#queued { height: auto; color: #f5a97f; margin-bottom: 1; text-wrap: nowrap; text-overflow: ellipsis; }
 #attached { height: auto; color: #a6da95; margin-bottom: 1; }
 #composer:focus { border: none; }
 #chips { height: 1; margin: 1 0; }
@@ -92,6 +107,23 @@ ModalScreen { align: center middle; background: #000000 65%; }
 .popup-list > .option-list--option { padding: 0 1; }
 .popup-list > .option-list--option-highlighted { background: #f5a97f; color: #111111; text-style: bold; }
 .popup-list:focus > .option-list--option-highlighted { background: #f5a97f; color: #111111; }
+.connect-button, .connect-button:focus, .connect-button:hover {
+    width: 100%; height: 1; margin: 1 0 0 0; background: #f2f2f2; color: #0a0a0a; text-style: bold;
+    border: none; padding: 0;
+}
+.connect-button:disabled { background: #444444; color: #888888; }
+.login-buttons { height: auto; }
+.login-buttons Button { width: 1fr; margin: 1 1 0 0; }
+.login-buttons .connect-button { margin: 1 1 0 0; width: 1fr; }
+#login-code {
+    height: 3; content-align: center middle; text-align: center; text-style: bold; color: #f5a97f;
+    background: #101010; margin: 1 1 0 1;
+}
+#login-url { text-align: center; margin-top: 1; }
+LoginPopup.tight #login-url, LoginPopup.tight .login-foot { display: none; }
+LoginPopup.tight #login-code { height: 1; margin-top: 0; }
+LoginPopup.tight .connect-button { margin-top: 0; }
+LoginPopup.tight .login-buttons Button { margin-top: 0; }
 .popup-help { height: auto; max-height: 4; color: #808080; padding: 0 1; }
 .popup-body { height: auto; max-height: 12; padding: 0 1; margin-bottom: 1; background: #101010; }
 .form-fields { height: auto; max-height: 1fr; padding: 0 1; }

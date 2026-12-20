@@ -259,8 +259,9 @@ TOKEN = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4"
 
 def github_ok(request):
     if request.url.path == "/user":
-        return httpx.Response(200, json={"login": "octo"}, headers={"x-oauth-scopes": "repo",
-                                                                    "x-ratelimit-remaining": "4999"})
+        return httpx.Response(200, json={
+            "login": "octo", "name": "Octo Cat", "bio": "Builds things.", "public_repos": 8, "followers": 3,
+            "plan": {"name": "free"}}, headers={"x-oauth-scopes": "repo, workflow", "x-ratelimit-remaining": "4999"})
     return httpx.Response(200, json={"echo": request.url.path, "auth": request.headers.get("authorization", "")})
 
 
@@ -431,7 +432,7 @@ def test_gh_commands_are_sorted_into_read_write_and_destructive(project, tmp_pat
     for args in write:
         assert needs(args, project, tmp_path) == ["github_write"], args
     for args in destructive:
-        assert needs(args, project, tmp_path) == ["github_write", "destructive"], args
+        assert needs(args, project, tmp_path) == ["github_write", "github_delete"], args
 
 
 def test_gh_commands_that_could_leak_or_redirect_the_token_are_refused(project, tmp_path):
@@ -481,44 +482,6 @@ def test_tokens_are_redacted_by_shape_even_when_not_saved(tmp_path):
         assert secrets.redact(f"Authorization failed for {text}.") == "Authorization failed for [redacted]."
 
 
-async def test_github_menu_flow(project, tmp_path):
-    from zerocode.ui import menus
-
-    app = make_app(project)
-    app.fake.github = github_ok
-    async with app.run_test(size=(80, 30)) as pilot:
-        await pilot.press("ctrl+p")
-        await popup(pilot, "Menu")
-        await select(pilot, "github")
-        await popup(pilot, "GitHub")
-        await select(pilot, "token")
-        await popup(pilot, "GitHub token")
-        app.screen.query_one("Input").value = "short"
-        await pilot.press("enter")
-        await pilot.pause()
-        assert not app.secrets.get("github")  # rejected, form stays open
-        app.screen.query_one("Input").value = TOKEN
-        await pilot.press("enter")
-        await popup(pilot, "GitHub")  # the connection check result
-        assert "octo" in str(app.screen.query_one(".popup-body Static").render())
-        await select(pilot, "ok")
-        await popup(pilot, "GitHub")
-        assert app.secrets.get("github") == TOKEN
-        assert stat.S_IMODE(os.stat(app.secrets.path).st_mode) == 0o600
-        shown = plain(app.screen.query_one(OptionList).options)
-        assert TOKEN not in shown and "••••" + TOKEN[-4:] in shown
-        assert "OFF" in plain(app.screen.query_one(OptionList).options)  # shell access is opt-in
-        await select(pilot, "shell")
-        await until(pilot, lambda: app.settings.github_shell and app.store.load_settings().github_shell,
-                    "the toggle")
-        await popup(pilot, "GitHub")
-        await select(pilot, "forget")
-        await popup(pilot, "Remove the GitHub token?")
-        await select(pilot, "yes")
-        await popup(pilot, "GitHub")
-        assert not app.secrets.get("github")
-
-
 async def test_token_can_be_taken_from_gh(project, tmp_path, monkeypatch):
     from zerocode.tools.github import token_from_gh
 
@@ -539,7 +502,7 @@ def test_gh_api_bundled_and_attached_flags_cannot_hide_a_change(project, tmp_pat
         got = needs(args, project, tmp_path)
         assert "github_read" not in got and "github_write" in got, args
     # ones that could be a delete are asked about every time
-    assert "destructive" in needs(["api", "-iXDELETE", "repos/o/r"], project, tmp_path)
+    assert "github_delete" in needs(["api", "-iXDELETE", "repos/o/r"], project, tmp_path)
     # plain reads stay reads, including flags that take values
     for args in (["api", "repos/o/r", "-i"], ["api", "repos/o/r", "-q", ".name"], ["api", "repos/o/r", "-q.name"],
                  ["api", "repos/o/r", "-H", "Accept: x"], ["api", "repos/o/r", "--paginate", "--jq", ".[]"]):
@@ -585,7 +548,7 @@ def test_gh_clone_takes_no_extra_git_options_and_more_verbs_are_destructive(proj
         classify_gh(["repo", "clone", "o/r", "--", "--config", "core.x=y"], ctx_for(project, tmp_path))
     for args in (["repo", "deploy-key", "delete", "1"], ["release", "delete-asset", "v1", "a"],
                  ["label", "delete", "x"], ["cache", "delete", "1"], ["variable", "remove", "X"]):
-        assert "destructive" in needs(args, project, tmp_path), args
+        assert "github_delete" in needs(args, project, tmp_path), args
 
 
 def test_gh_always_runs_against_github_com_and_the_shell_does_not_get_the_token_by_default():

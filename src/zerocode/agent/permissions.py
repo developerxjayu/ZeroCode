@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
-from ..config import PERMISSIONS
+from ..config import ALWAYS_ASK, PERMISSIONS
 
 
 @dataclass
@@ -34,17 +34,18 @@ class Permissions:
         categories = {category for category, _ in needs}
         for category in categories:
             if self.policy.get(category, "ask") == "deny":
-                return False, f"“{PERMISSIONS[category][0]}” is set to Deny in Settings → Permissions."
+                where = "GitHub → Permissions" if category.startswith("github") else "Settings → Permissions"
+                return False, f"“{PERMISSIONS[category][0]}” is set to Deny in {where}."
         async with self._lock:
             if self.unattended():
                 return True, ""
             pending = [(c, d) for c, d in needs
-                       if self.policy.get(c, "ask") == "ask" and (c == "destructive" or c not in self.grants)]
+                       if self.policy.get(c, "ask") == "ask" and (c in ALWAYS_ASK or c not in self.grants)]
             if not pending:
                 return True, ""
             reasons = list(dict.fromkeys((PERMISSIONS[c][0], d) for c, d in pending))
             return await self.ask(PermissionRequest(
-                title, reasons, preview, all(c != "destructive" for c, _ in pending)),
+                title, reasons, preview, all(c not in ALWAYS_ASK for c, _ in pending)),
                 [c for c, _ in pending])
 
     async def ask(self, request: PermissionRequest, categories: list) -> tuple[bool, str]:

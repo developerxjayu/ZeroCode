@@ -18,6 +18,7 @@ from .. import attachments, config, reset
 from ..agent import Agent, Event, PermissionRequest
 from ..agent.prompts import CONTINUE
 from ..paths import data_dir
+from ..tools import github as github_tool
 from ..providers import ModelUnavailable, ProviderClient, ProviderError, Registry
 from ..providers.adapters import pick_level, thinking_capability
 from ..providers.base import sees_images
@@ -26,29 +27,33 @@ from ..storage import Project, Session, StorageError, Store
 from . import menus
 from .editor import EditorScreen
 from .text import count, sanitize, shorten
-from .widgets import (ChatLog, Chip, Composer, Note, StepGroup, Thought, ToolBlock, UserMessage,
+from .widgets import (ChatLog, Chip, Composer, Note, StepGroup, TabBar, Thought, ToolBlock, UserMessage,
                       changes_text, logo)
 
 log = logging.getLogger("zerocode")
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 MAX_RENDERED = 200
 MAX_ATTACHED = 4
+MAX_TABS = 8
+TAB_NAME = 16
 # How a run can end with work left to do.
 RESUMABLE = ("cancelled", "error", "max_steps", "running")
 
 
 class MainScreen(Screen):
     def compose(self) -> ComposeResult:
+        yield TabBar(id="tabbar")
         yield Static(id="top-space")
         yield Static(logo(), id="logo")
         yield ChatLog()
         with Vertical(id="home-wrap"):
             with Vertical(id="composer-box"):
                 yield Chip("", id="attached", markup=False)
+                yield Chip("", id="queued", markup=False)
                 with Horizontal(id="input-row"):
                     yield Chip("+", id="attach", markup=False)
                     yield Composer(id="composer")
-                    yield Chip("▶ Continue", id="continue", markup=False)
+                    yield Chip("", id="action", markup=False)
                 with Horizontal(id="chips"):
                     yield Chip("", id="chip-mode", markup=False)
                     yield Static(" · ", classes="sep")
@@ -126,6 +131,9 @@ class ZeroCodeApp(App):
         self._retry_note: Note | None = None
         self.pending: list[dict] = []  # attachments for the next message
         self.resumable = False
+        self.github_info: dict | None = None  # the connected GitHub profile, once loaded
+        self.queued: list[tuple[str, list]] = []  # follow-ups typed while the agent works
+        self._drafts: dict = {}  # unsent text per session (None: the new chat)
         self._looked_up: set = set()  # models whose inputs were asked for
 
     def get_default_screen(self) -> Screen:
@@ -133,6 +141,7 @@ class ZeroCodeApp(App):
 
     def on_mount(self) -> None:
         self.theme = "textual-dark"
+        github_tool.clean_login_folder(data_dir())  # left over from a crashed login
         self.run_worker(self._consume(), group="events")
         self.set_interval(0.12, self._tick)
         for warning in (self.store.warning, self.secrets.warning):
@@ -270,7 +279,8 @@ class ZeroCodeApp(App):
         key = "ctrl+home" if self.settings.menu_key == "ctrl+home" else "ctrl+p"
         main.query_one("#menu-hint", Chip).update(f"{key} menu")
         main.query_one("#attach", Chip).display = bool(model and sees_images(model))
-        main.query_one("#continue", Chip).display = self.can_continue()
+        self.refresh_action()
+        self.refresh_tabs()
         shown = main.query_one("#attached", Chip)
         shown.display = bool(self.pending)
         shown.update(sanitize(" ".join(
@@ -290,6 +300,146 @@ class ZeroCodeApp(App):
 
     def can_continue(self) -> bool:
         return self.resumable and not self.running and self.session is not None
+
+    # -- the tabs at the top ------------------------------------------------------
+    def tab_sessions(self) -> list[Session]:
+        """This project's most recent sessions, oldest first, always including the open one."""
+        if self.project:
+            found = self.store.sessions(self.project.id)
+        else:
+            found = [s for s in self.store.sessions()
+                     if s.project_id is None and s.workdir == str(self.workdir)]
+        recent = sorted(found, key=lambda s: s.updated, reverse=True)[:MAX_TABS]
+        if self.session:
+            recent = [self.session if s.id == self.session.id else s for s in recent]
+            if all(s.id != self.session.id for s in recent):
+                recent.append(self.session)
+        return sorted(recent, key=lambda s: s.created)
+
+    def tab_mark(self, session: Session) -> str:
+        """● working, ⚠ waiting for you, ✗ failed, ■ stopped; nothing when all is well."""
+        if self.session and session.id == self.session.id and self.running:
+            return "⚠ " if self._activity.startswith("Waiting") else "● "
+        return {"error": "✗ ", "cancelled": "■ ", "max_steps": "■ ",
+                "running": "■ "}.get(session.meta.get("status", ""), "")
+
+    def refresh_tabs(self) -> None:
+        if not self.screen_stack or not isinstance(self.screen_stack[0], MainScreen):
+            return
+        bar = self.main.query("#tabbar")
+        if not bar:
+            return
+        try:
+            sessions = self.tab_sessions()
+        except (StorageError, ValueError, OSError):
+            return  # keep the tabs as they are
+        tabs = [(s.id, self.tab_mark(s) + shorten(sanitize(s.title or "New chat"), TAB_NAME),
+                 bool(self.session and s.id == self.session.id)) for s in sessions]
+        if self.session is None:
+            tabs.append(("", "New chat", True))
+        self._tab_ids = bar.first().show(tabs)
+
+    def open_tab(self, widget_id: str) -> None:
+        session_id = getattr(self, "_tab_ids", {}).get(widget_id)
+        if not session_id or (self.session and session_id == self.session.id):
+            return
+        try:
+            session = self.store.session(session_id)
+            if session is None:
+                self.warn("That chat no longer exists.")
+                self.refresh_tabs()
+            else:
+                self.open_session(session)
+        except (StorageError, ValueError, OSError) as error:
+            self.warn(f"Could not open that chat: {error}")
+
+    def new_tab(self) -> None:
+        if self.session is None and not self.running:  # already on an empty chat
+            self.main.query_one(Composer).focus()
+            return
+        self.new_chat(self.project)
+
+    # -- the button beside the text box ------------------------------------------
+    ACTION_LABELS = {"send": "↑", "idle": "↑", "continue": "▶ Continue", "follow": "↳ Follow up",
+                     "stop": "■ Stop"}
+
+    def composer_text(self) -> str:
+        try:
+            return self.main.query_one(Composer).text.strip()
+        except Exception:
+            return ""
+
+    def action_kind(self) -> str:
+        """What the button does now: send, follow (queue while working), continue, stop or nothing."""
+        has_input = bool(self.composer_text() or self.pending)
+        if self.running:
+            return "follow" if has_input else "stop"
+        if has_input:
+            return "send"
+        return "continue" if self.can_continue() else "idle"
+
+    def refresh_action(self) -> None:
+        main = self.main
+        if not main.query("#action"):
+            return
+        kind = self.action_kind()
+        button = main.query_one("#action", Chip)
+        button.update(self.ACTION_LABELS[kind])
+        for name in self.ACTION_LABELS:
+            button.set_class(kind == name, name)
+        main.query_one(Composer).placeholder = "Follow up..." if self.running else "Ask anything..."
+        queued = main.query_one("#queued", Chip)
+        queued.display = bool(self.queued)
+        if self.queued:
+            first = shorten(self.queued[-1][0].replace("\n", " "), 50)
+            more = f" (+{len(self.queued) - 1})" if len(self.queued) > 1 else ""
+            queued.update(sanitize(f"↳ Queued: {first}{more} · tap to take back"))
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if isinstance(event.text_area, Composer) and self.screen is self.screen_stack[0]:
+            self.refresh_action()
+
+    def submit_input(self) -> None:
+        composer = self.main.query_one(Composer)
+        self.on_composer_submitted(Composer.Submitted(composer.text.strip()))
+        composer.focus()
+
+    def _queue(self, text: str) -> None:
+        if sum(len(f) for _, f in self.queued) + len(self.pending) > MAX_ATTACHED:
+            self.warn(f"Only {MAX_ATTACHED} files can wait for the next message. Send or take back the queue first.")
+            return
+        files, self.pending = self.pending, []
+        self.queued.append((text, files))
+        self.main.query_one(Composer).clear()
+        self.refresh_composer()
+
+    def _unqueue(self) -> None:
+        """Put queued follow-ups back in the text box, so nothing is sent by surprise."""
+        if not self.queued:
+            return
+        texts = [t for t, _ in self.queued if t]
+        for _, files in self.queued:
+            self.pending = (files + self.pending)[:MAX_ATTACHED]
+        self.queued = []
+        composer = self.main.query_one(Composer)
+        composer.text = "\n\n".join(filter(None, texts + [composer.text.strip()]))
+        composer.move_cursor(composer.document.end)
+        self.refresh_composer()
+
+    def _send_queued(self, status: str) -> None:
+        """After a run: send the follow-ups if it finished, otherwise return them to the text box."""
+        if not self.queued:
+            return
+        session = self.session
+        if status != "done" or session is None or not self._model_ready(session):
+            self._unqueue()
+            self.notify("Your follow-up is back in the text box." if status != "done"
+                        else "Your follow-up is in the text box.", markup=False)
+            return
+        text = "\n\n".join(t for t, _ in self.queued if t) or "See the attached file."
+        files = [f for _, fs in self.queued for f in fs][:MAX_ATTACHED]
+        self.queued = []
+        self._start(session, text, files)
 
     def _refresh_status(self) -> None:
         main = self.main
@@ -403,8 +553,20 @@ class ZeroCodeApp(App):
             self.action_menu()
         elif message.chip_id == "status" and self.running:
             self.stop_agent()
-        elif message.chip_id == "continue":
-            self.action_continue()
+        elif message.chip_id == "action":
+            kind = self.action_kind()
+            if kind == "continue":
+                self.action_continue()
+            elif kind in ("send", "follow"):
+                self.submit_input()
+            elif kind == "stop":
+                self.stop_agent()
+        elif message.chip_id == "queued":
+            self._unqueue()
+        elif message.chip_id == "new-tab":
+            self.new_tab()
+        elif message.chip_id and message.chip_id.startswith("tab-"):
+            self.open_tab(message.chip_id)
         elif message.chip_id in ("attach", "attached"):
             self.action_attach()
 
@@ -432,9 +594,30 @@ class ZeroCodeApp(App):
             return False
         return True
 
+    def _draft_key(self):
+        """A session's own id, or one slot per project for chats not started yet."""
+        if self.session:
+            return self.session.id
+        return ("new", self.project.id if self.project else None)
+
+    def _stash_draft(self) -> None:
+        """Keep the unsent text of the session being left."""
+        text = self.main.query_one(Composer).text
+        if text.strip():
+            self._drafts[self._draft_key()] = text
+        else:
+            self._drafts.pop(self._draft_key(), None)
+
+    def _restore_draft(self) -> None:
+        composer = self.main.query_one(Composer)
+        # Taken out of the store: it lives in the text box now, and is kept again only if you leave unsent.
+        composer.text = self._drafts.pop(self._draft_key(), "")
+        composer.move_cursor(composer.document.end)
+
     def new_chat(self, project: Project | None = None) -> bool:
         if not self.may_change_session():
             return False
+        self._stash_draft()
         self.session, self.project = None, project
         self.pending, self.resumable = [], False
         self.mode = self.settings.default_mode
@@ -442,6 +625,7 @@ class ZeroCodeApp(App):
         self._reset_view()
         self.main.remove_class("chat")
         self.main.add_class("home")
+        self._restore_draft()
         self.refresh_composer()
         self.main.query_one(Composer).focus()
         return True
@@ -449,6 +633,7 @@ class ZeroCodeApp(App):
     def open_session(self, session: Session) -> bool:
         if not self.may_change_session():
             return False
+        self._stash_draft()
         if not Path(session.workdir).is_dir():
             self.warn(f"The project folder is missing: {session.workdir}")
         # Removing every approval is never carried over silently from earlier.
@@ -470,6 +655,7 @@ class ZeroCodeApp(App):
             self.main.query_one(ChatLog).flow.mount(Note(
                 "This chat was in Goal mode and reopened in Build. Choose Goal again to continue "
                 "without approvals.", "warn"))
+        self._restore_draft()
         self.refresh_composer()
         if session.provider_id:
             try:
@@ -482,6 +668,7 @@ class ZeroCodeApp(App):
         self.store.delete_session(session_id)
         if self.session and self.session.id == session_id:
             self.new_chat(self.project)
+        self._drafts.pop(session_id, None)
 
     def project_removed(self, project_id: str) -> None:
         if (self.project and self.project.id == project_id) or (
@@ -550,7 +737,7 @@ class ZeroCodeApp(App):
         if not message.text and not self.pending:
             return
         if self.running:
-            self.warn("Still working. Press esc twice to stop first.")
+            self._queue(message.text)
             return
         session = self.session or self.draft_session()
         if not self._model_ready(session):
@@ -600,6 +787,8 @@ class ZeroCodeApp(App):
             return False
         self.agent.grants.clear()
         self._looked_up.clear()
+        self._drafts.clear()
+        self.main.query_one(Composer).clear()
         self.settings = self.store.load_settings()
         self.new_chat(None)
         self.notify("ZeroCode has been reset.", markup=False)
@@ -615,6 +804,7 @@ class ZeroCodeApp(App):
 
         self.bell()
         self._activity = "Waiting for your approval"
+        self.refresh_tabs()
         await self.push_screen(popup, answered)
         try:
             return await future
@@ -624,6 +814,7 @@ class ZeroCodeApp(App):
             raise
         finally:
             self._activity = "Working"
+            self.refresh_tabs()
 
     async def _show(self, popup):
         """Show a popup from the agent's task and wait for its result."""
@@ -645,6 +836,7 @@ class ZeroCodeApp(App):
         """The agent's question tool: choose an option or type an answer. None if dismissed."""
         self.bell()
         self._activity = "Waiting for your answer"
+        self.refresh_tabs()
         try:
             while True:
                 choice = await self._show(menus.question_popup(question, options))
@@ -659,6 +851,7 @@ class ZeroCodeApp(App):
                     break  # Esc or an empty box goes back to the options
         finally:
             self._activity = "Working"
+            self.refresh_tabs()
         await self._mount(Note(f"Q: {question}\nA: {answer}"))
         return answer
 
@@ -782,3 +975,4 @@ class ZeroCodeApp(App):
             self._outcome = {"done": "✓ Finished", "error": "✗ Failed", "cancelled": "■ Stopped",
                              "max_steps": "■ Step limit"}[data["status"]]
             self.refresh_composer()
+            self._send_queued(data["status"])
