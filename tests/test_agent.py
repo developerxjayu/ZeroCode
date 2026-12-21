@@ -44,7 +44,7 @@ async def test_ask_mode_is_read_only(harness, project):
     assert not (project / "x.txt").exists() and not (project / "y").exists()
     offered = {t["function"]["name"] for t in h.fake.requests[0]["tools"]}
     assert offered == {"read", "glob", "grep", "list", "delegate", "web_search", "web_fetch", "question",
-                       "github_get"}
+                       "github_get", "todo"}
     assert all(not r["ok"] and "Ask mode" in r["output"] for r in h.of("tool_end"))
 
 

@@ -6,11 +6,12 @@ from .github import GhTool, GithubApiTool, GithubGetTool
 from .question import QuestionTool
 from .files import EditTool, GlobTool, GrepTool, ListTool, PatchTool, ReadTool, WriteTool
 from .shell import ShellTool
+from .todo import TodoTool
 from .web import WebFetchTool, WebSearchTool
 
 ALL_TOOLS: tuple = (ReadTool(), WriteTool(), EditTool(), PatchTool(), ShellTool(),
                     GlobTool(), GrepTool(), ListTool(), DelegateTool(),
-                    WebSearchTool(), WebFetchTool(), QuestionTool(),
+                    WebSearchTool(), WebFetchTool(), QuestionTool(), TodoTool(),
                     GithubGetTool(), GithubApiTool(), GhTool())
 
 
@@ -20,7 +21,7 @@ def tools_for(mode: str, subagent: bool = False) -> dict[str, Tool]:
     for tool in ALL_TOOLS:
         # Subagents study the project itself: no nesting and no web access.
         if subagent and (not tool.read_only or tool.name in ("delegate", "web_search", "web_fetch",
-                                                              "question", "github_get")):
+                                                              "question", "github_get", "todo")):
             continue
         if mode == "goal" and tool.name == "question":
             continue  # Goal mode never waits for the user

@@ -33,6 +33,15 @@ Keep replies concise and readable on a narrow phone screen. Use Markdown.
 The user can switch modes during a chat. Each of their messages ends with a [Mode: …] line; the newest \
 one is the mode you are in now and overrides anything said earlier about modes."""
 
+PLANNING = """Task checklist: for a task with three or more distinct steps, first call the todo tool \
+with the steps in order, the first one in_progress. Keep exactly one item in_progress. When a step is \
+finished AND you have seen the evidence (a tool result) that it worked, call todo again with the whole \
+list: that item done, the next one in_progress. Never mark something done that failed or that you did \
+not check; mark a step you decide against as skipped and say why in its text. If the task changes, \
+replace the list. Do not make a checklist for one or two simple steps or for a plain question. The user \
+sees the list and the app keeps it even when the conversation is compacted; a note with its current \
+state follows the conversation, so do not reply to that note."""
+
 BUILD = """Mode: BUILD. Carry the task through to completion: explore, make the changes, run what can \
 verify them, fix what fails, then summarise what changed and what you verified. Ask the user only \
 when you cannot reasonably decide yourself, with the question tool. Prefer small targeted edits over \
@@ -70,7 +79,7 @@ SUBAGENTS = {
 SUMMARISE = """Summarise this coding session so another instance of you can continue it without the \
 original messages. Include: the user's goals and constraints in their own words, decisions made, files \
 read or changed (with paths), commands run and their outcomes, unresolved errors, and the next step. \
-Report only what the transcript shows. Be compact."""
+Report only what the transcript shows. Be compact. The app keeps the task checklist separately, so do not repeat it."""
 
 
 def instruction_files(root: Path, data_dir: Path) -> list[Path]:
@@ -128,6 +137,8 @@ def system_prompt(mode: str, root: Path, data_dir: Path, description: str = "",
     if repo and not subagent:
         parts.append(f"This project's GitHub repository is {repo} (from the git remote \"origin\"). "
                      "Use it when the user says \"the repo\" or \"this repository\" for GitHub tools.")
+    if not subagent:
+        parts.append(PLANNING)
     instructions = project_instructions(root, data_dir)
     if instructions:
         parts.append(instructions)

@@ -205,6 +205,7 @@ class Settings:
     show_reasoning: bool = True
     menu_key: str = "ctrl+p"
     web_search: str = "auto"
+    approve_plan: bool = False  # pause after a new checklist until the user says go
     github_shell: bool = False  # shell commands may use the saved GitHub token (off: they can read it)
 
     def to_dict(self) -> dict:

@@ -18,6 +18,7 @@ from rich.text import Text
 
 from .. import attachments, config, projects
 from ..agent import PermissionRequest
+from .. import plan as plan_module
 from ..paths import data_dir
 from ..providers import Provider, ProviderError
 from ..providers.adapters import pick_level, thinking_capability
@@ -816,6 +817,28 @@ async def permissions_menu(app) -> None:
         app.update_settings(permissions=policy)
 
 
+async def plan_menu(app) -> None:
+    """The full checklist; read-only for the user, who can clear it."""
+    selected = None
+    while True:
+        items = app.plan_items()
+        if not items:
+            return
+        done, total = plan_module.counts(items)
+        rows = [Item(str(number), f"{plan_module.MARKS[item['status']]} {item['text']}")
+                for number, item in enumerate(items)]
+        choice = await app.ask(Menu(f"Plan · {done} of {total} finished", rows, selected=selected,
+                                    search=False, button=("Clear plan", "clear"),
+                                    footer="✓ done  ◉ working on  ○ waiting  – skipped. "
+                                           "To change the plan, tell the agent."))
+        if choice is None:
+            return
+        if choice == "clear":
+            app.clear_plan()
+            return
+        selected = choice
+
+
 async def general_menu(app) -> None:
     selected = None
     while True:
@@ -825,6 +848,9 @@ async def general_menu(app) -> None:
             Item("mouse", "Touch / mouse support", "ON" if settings.mouse else "OFF",
                  help="Turn OFF if tapping should open the Android keyboard. Restart to apply."),
             Item("reasoning", "Show model thinking", "ON" if settings.show_reasoning else "OFF"),
+            Item("approve", "Approve the plan first", "ON" if settings.approve_plan else "OFF",
+                 help="When the agent makes a new checklist, it waits for your go before starting. "
+                      "Not used in Goal mode."),
         ], selected=selected, footer=f"Data: {data_dir()}"))
         if choice is None:
             return
@@ -834,6 +860,8 @@ async def general_menu(app) -> None:
             app.notify("Restart ZeroCode to apply.", markup=False)
         elif choice == "reasoning":
             app.update_settings(show_reasoning=not settings.show_reasoning)
+        elif choice == "approve":
+            app.update_settings(approve_plan=not settings.approve_plan)
         else:
             def validate(values):
                 path = Path(values["path"].strip() or ".").expanduser()

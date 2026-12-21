@@ -16,6 +16,7 @@ from textual.widgets import Markdown, Static, TextArea
 
 from .. import attachments, config, reset
 from ..agent import Agent, Event, PermissionRequest
+from .. import plan as plan_module
 from ..agent.prompts import CONTINUE
 from ..paths import data_dir
 from ..tools import github as github_tool
@@ -49,6 +50,7 @@ class MainScreen(Screen):
         with Vertical(id="home-wrap"):
             with Vertical(id="composer-box"):
                 yield Chip("", id="attached", markup=False)
+                yield Chip("", id="plan", markup=False)
                 yield Chip("", id="queued", markup=False)
                 with Horizontal(id="input-row"):
                     yield Chip("+", id="attach", markup=False)
@@ -388,12 +390,36 @@ class ZeroCodeApp(App):
         for name in self.ACTION_LABELS:
             button.set_class(kind == name, name)
         main.query_one(Composer).placeholder = "Follow up..." if self.running else "Ask anything..."
+        self.refresh_plan()
         queued = main.query_one("#queued", Chip)
         queued.display = bool(self.queued)
         if self.queued:
             first = shorten(self.queued[-1][0].replace("\n", " "), 50)
             more = f" (+{len(self.queued) - 1})" if len(self.queued) > 1 else ""
             queued.update(sanitize(f"↳ Queued: {first}{more} · tap to take back"))
+
+    def plan_items(self) -> list[dict]:
+        return Agent.plan_of(self.session) if self.session else []
+
+    def refresh_plan(self) -> None:
+        """The one-line checklist strip above the text box."""
+        main = self.main
+        if not main.query("#plan"):
+            return
+        strip = main.query_one("#plan", Chip)
+        items = self.plan_items()
+        strip.display = bool(items)
+        if items:
+            done, total = plan_module.counts(items)
+            current = plan_module.current(items)
+            strip.update(sanitize(f"☑ Plan {done}/{total}" + (f" · {shorten(current, 60)}" if current else
+                                                               " · finished") + "  ›"))
+            strip.set_class(not current, "finished")
+
+    def clear_plan(self) -> None:
+        if self.session and self.session.meta.pop("plan", None) is not None:
+            self.store.save_session(self.session)
+        self.refresh_plan()
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if isinstance(event.text_area, Composer) and self.screen is self.screen_stack[0]:
@@ -563,6 +589,8 @@ class ZeroCodeApp(App):
                 self.stop_agent()
         elif message.chip_id == "queued":
             self._unqueue()
+        elif message.chip_id == "plan":
+            self.flow(menus.plan_menu(self))
         elif message.chip_id == "new-tab":
             self.new_tab()
         elif message.chip_id and message.chip_id.startswith("tab-"):
@@ -953,6 +981,13 @@ class ZeroCodeApp(App):
                 self._activity = "Compacting context"
             else:
                 await self._mount(Note(f"Compacted {data['messages']} earlier messages to save context."))
+        elif kind == "plan":
+            self.refresh_plan()
+            items = data["plan"]
+            if data.get("fresh"):
+                await self._mount(Note("Plan\n" + "\n".join(plan_module.lines(items)), "plan"))
+            elif data.get("finished"):
+                await self._mount(Note("Plan finished\n" + "\n".join(plan_module.lines(items)), "plan"))
         elif kind == "notice":
             await self._mount(Note(data["text"], "warn"))
         elif kind == "error":
@@ -970,6 +1005,11 @@ class ZeroCodeApp(App):
             text = changes_text(data["changes"], data["status"], data["steps"])
             if text:
                 await self._mount(Note(text))
+            left = plan_module.open_items(self.plan_items())
+            if left and data["status"] in ("done", "max_steps") and self.mode != "goal":
+                finished, total = plan_module.counts(self.plan_items())
+                await self._mount(Note(f"Plan: {finished} of {total} finished, {len(left)} not done. "
+                                       "Say \"continue\" or tap Continue to carry on.", "warn"))
             self.running = False
             self.resumable = data["status"] in RESUMABLE and data.get("resumable", True)
             self._outcome = {"done": "✓ Finished", "error": "✗ Failed", "cancelled": "■ Stopped",

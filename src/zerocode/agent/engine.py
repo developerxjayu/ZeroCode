@@ -20,10 +20,12 @@ from ..secrets import mask
 from ..storage import Session, Store, StorageError
 from ..tools import ToolContext, ToolError, ToolResult, github, tools_for
 from ..unicode import clean, scrub
+from .. import plan as plan_module
 from . import context, prompts
 from .permissions import Approver, PermissionRequest, Permissions
 
 MAX_CONTINUATIONS = 3
+MAX_PLAN_NUDGES = 2
 LOOP_THRESHOLD = 3
 SUBAGENT_STEPS = 25
 
@@ -162,6 +164,9 @@ class Agent:
             level=session.level or settings.thinking_level,
         )
         run.ctx.delegate = lambda agent, task: self._subagent(run, agent, task)
+        run.ctx.get_plan = lambda: self.plan_of(session)
+        run.ctx.set_plan = lambda items: self._set_plan(run, items)
+        run.ctx.approve_plan = settings.approve_plan and mode != "goal"
 
         status = "error"
         try:
@@ -198,6 +203,28 @@ class Agent:
             self._finish(run, status)
         return status
 
+    @staticmethod
+    def plan_of(session: Session) -> list[dict]:
+        """The checklist of a chat, tolerating anything odd in stored data."""
+        raw = session.meta.get("plan")
+        if not isinstance(raw, list):
+            return []
+        try:
+            return plan_module.validate(raw)[0]
+        except plan_module.PlanError:
+            return []
+
+    def _set_plan(self, run: _Run, items: list[dict]) -> None:
+        before = self.plan_of(run.session)
+        if items:
+            run.session.meta["plan"] = items
+        else:
+            run.session.meta.pop("plan", None)
+        self.store.save_session(run.session)
+        was_open, is_open = bool(plan_module.open_items(before)), bool(plan_module.open_items(items))
+        self._event("plan", plan=items, fresh=is_open and not was_open,
+                    finished=was_open and not is_open and bool(items))
+
     def _finish(self, run: _Run, status: str) -> None:
         changes = list(run.changes.values())
         try:
@@ -225,6 +252,7 @@ class Agent:
     async def _loop(self, run: _Run) -> str:
         tools = tools_for(run.mode)
         continuations = 0
+        nudges = 0
         while True:
             limit = run.max_steps
             if limit and run.step >= limit:
@@ -262,6 +290,21 @@ class Agent:
                 self._notice(run, "The reply was cut off by the output limit.")
             elif completion.finish_reason == "content_filter":
                 self._notice(run, "The provider's content filter stopped this reply.")
+            open_plan = plan_module.open_items(self.plan_of(run.session))
+            if open_plan and not last and run.unattended:
+                # Goal mode: the run is not over while the checklist still has open items.
+                if nudges < MAX_PLAN_NUDGES:
+                    nudges += 1
+                    listing = "\n".join(f"- {item['text']}" for item in open_plan[:10])
+                    self.store.add_message(run.session.id, "user", {
+                        "role": "user", "hidden": True,
+                        "content": "The task checklist still has open items:\n" + listing +
+                                   "\nContinue with them. If one is already finished, check it and mark it "
+                                   "done; if it cannot or should not be done, mark it skipped and say why. "
+                                   "Do not claim anything is done that you did not verify."})
+                    continue
+                self._notice(run, f"Goal mode stopped with {len(open_plan)} checklist item(s) still open: "
+                                  + "; ".join(item["text"] for item in open_plan[:5]) + ".")
             return "max_steps" if last else "done"
 
     # -- model calls --------------------------------------------------------
@@ -304,6 +347,11 @@ class Agent:
             with_files = any(isinstance(m.get("content"), list) for m in sent)
             messages = [{"role": "system", "content": system}]
             messages += build_messages(run.provider, run.model, sent)
+            kept = self.plan_of(run.session)
+            if kept and "todo" in tools:
+                # At the very end, not in the system prompt: the prompt stays cacheable and the item
+                # texts are never given the weight of instructions.
+                messages.append({"role": "user", "content": plan_module.note(kept)})
             payload, notices = build_payload(run.provider, run.model, messages, schemas,
                                              run.ai, run.thinking, run.level)
             if last:

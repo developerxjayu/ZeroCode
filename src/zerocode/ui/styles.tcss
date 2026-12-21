@@ -88,6 +88,10 @@ Screen.narrow #usage, Screen.narrow .wide-only, Screen.narrow #chip-provider { d
 .note { height: auto; color: #808080; margin: 1 0 0 0; }
 .note-error { color: #ed8796; }
 .note-warn { color: #eed49f; }
+.note-plan { color: #a6adc8; margin: 1 0 0 0; padding: 0 1; background: #161616; }
+#plan { height: auto; color: #7aa2f7; margin-bottom: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+#plan.finished { color: #a6da95; }
+Screen.short #plan { margin-bottom: 0; }
 
 /* ---- popups ---------------------------------------------------------- */
 ModalScreen { align: center middle; background: #000000 65%; }

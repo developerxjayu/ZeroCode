@@ -95,6 +95,11 @@ class HelpScreen(Popup):
             "↑ sends. ▶ Continue shows when the agent stopped early and the box is empty; typing turns "
             "it into ↑. While the agent works it is ↳ Follow up (queued, sent when the run finishes) "
             "or ■ Stop. The top bar has a tab per chat of this project, and + for a new one.")
+        yield "Plan checklist", Text(
+            "For bigger tasks the agent makes a checklist and ticks steps off. The strip above the text "
+            "box shows Plan 3/7 and the current step; tap it for the full list and Clear plan. It is "
+            "kept even when the context is compacted. To change it, tell the agent. Settings → General "
+            "→ Approve the plan first makes it wait for your go.")
         yield "Files and images", Text(
             "When the model accepts images, + appears beside the input. Choose from the phone "
             "(needs the Termux:API app and pkg install termux-api) or enter a path. Copies are kept "

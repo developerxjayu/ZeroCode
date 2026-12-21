@@ -85,7 +85,7 @@ Open the menu and choose **Help** for keys, tools, commands and current permissi
 ## Modes and tools
 
 - **Build** can `read`, `write`, `edit`, `patch`, `shell`, `glob`, `grep`, `list`, `delegate`,
-  `web_search`, `web_fetch`, `question`, `github_get`, `github_api` and `gh`.
+  `web_search`, `web_fetch`, `question`, `todo`, `github_get`, `github_api` and `gh`.
 - **Ask** is read-only: everything except `write`, `edit`, `patch`, `shell`, `github_api` and `gh`.
   Enforced by the app.
 - **Goal** has Build's tools but never asks for approval, retries without limit and has no step
@@ -97,6 +97,28 @@ Open the menu and choose **Help** for keys, tools, commands and current permissi
 - The model is told its mode on every message (`[Mode: …]`), so it knows after you switch.
 - `delegate` starts read-only *explore* or *plan* subagents (no web access).
 - `AGENTS.md` in your project (and `~/.zerocode/AGENTS.md`) is added to the instructions.
+
+## Task checklist (plan)
+
+For a task with three or more steps the agent first makes a checklist with the `todo` tool and ticks
+steps off as it finishes and checks them. ZeroCode keeps the list in the chat's saved data (not in
+the conversation), so **context compaction cannot lose it**, and it is sent to the model again,
+after the history, on every request.
+
+- A one-line strip above the text box shows `Plan 3/7 · current step`. Tap it for the full list
+  (✓ done, ◉ working on, ○ waiting, – skipped) and a **Clear plan** button. You cannot edit single
+  items: tell the agent in the chat. A card appears in the chat when a plan starts and when it is
+  finished; later updates only change the strip.
+- It is kept per chat: it comes back when you reopen the chat or tap its tab, and goes away with the
+  chat or a hard reset. It is also available in Ask mode (it only changes ZeroCode's own notes,
+  never your project) and needs no permission.
+- **Goal mode** does not end while items are open: the agent is reminded up to two times, then stops
+  and says which items are not done. In Build mode a plan left unfinished is shown honestly
+  ("1 of 4 finished, 3 not done").
+- Settings → General → **Approve the plan first** (OFF by default): after a new plan is made, a
+  question asks "Start / Change the plan" before any work. Not used in Goal mode.
+- The agent is told to tick an item only after a tool result showed it worked. That is a rule it
+  follows, not something the app can prove, so read the list as the agent's claim.
 
 ## GitHub
 

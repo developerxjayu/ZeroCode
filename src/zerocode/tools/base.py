@@ -37,6 +37,9 @@ class ToolContext:
     github_token: str = ""  # sent only to api.github.com and gh; never shown to the model
     github_shell: bool = False  # also let shell commands use it (git push, gh)
     ask: Callable[[str, list], Awaitable[str | None]] | None = None  # the question tool's way to the user
+    get_plan: Callable[[], list] | None = None  # the task checklist of this chat, kept by the app
+    set_plan: Callable[[list], None] | None = None
+    approve_plan: bool = False  # ask the user before starting on a new plan
 
     def resolve(self, raw: str) -> Path:
         """Turn a model-supplied path into an absolute one.
