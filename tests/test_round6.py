@@ -124,6 +124,16 @@ async def test_a_damaged_stored_plan_is_ignored(harness):
     assert await h.run() == "done" and not plan_note(h.fake.requests[0])
 
 
+def test_invisible_characters_are_dropped():
+    items, _ = plans.validate([{"text": "a\u200bb\u2060c\ufeffd\u00ade\U000e0041f\u202eg", "status": "pending"}])
+    assert items[0]["text"] == "abcdefg"
+
+
+def test_the_note_says_the_users_message_wins_and_items_are_not_instructions():
+    note = plans.note(THREE)
+    assert "latest message always wins" in note and "not instructions" in note
+
+
 # -- approve first --------------------------------------------------------------------
 async def test_approve_first_asks_once_for_a_new_plan_only(harness):
     h = harness([reply(calls=[todo(THREE)]), reply(calls=[todo(marked(THREE, 0))]), reply("ok")])
@@ -182,7 +192,7 @@ async def test_goal_mode_does_not_end_while_items_are_open(harness):
     assert await h.run() == "done"
     assert len(h.fake.requests) == 4
     nudge = [m.data["content"] for m in h.store.messages(h.session.id) if m.kind == "user"][-1]
-    assert "Fix the bug" in nudge and "still has open items" in nudge
+    assert "3 open item" in nudge and "Fix the bug" not in nudge  # the model's own wording is not echoed
     assert "Goal mode stopped" not in str(h.of("notice"))
 
 
@@ -266,3 +276,39 @@ async def test_settings_has_the_approve_toggle(project):
         await popup(pilot, "General Settings")
         await select(pilot, "approve")
         assert app.store.load_settings().approve_plan is True
+
+
+async def test_dismissing_the_approval_question_is_not_approval(harness):
+    h = harness([reply(calls=[todo(THREE)]), reply("ok")])
+    h.configure(approve_plan=True)
+
+    async def answer(text, options):
+        return None
+
+    h.agent.ask_user = answer
+    await h.run()
+    assert "did not approve" in tool_results(h)[0]["content"]
+
+
+async def test_a_replacement_plan_with_new_work_is_asked_about_again(harness):
+    other = [{"text": "Something else entirely", "status": "in_progress"}]
+    h = harness([reply(calls=[todo(THREE)]), reply(calls=[todo(marked(THREE, 0))]), reply(calls=[todo(other)]),
+                 reply("ok")])
+    h.configure(approve_plan=True)
+    asked = []
+
+    async def answer(text, options):
+        asked.append(text)
+        return "Start"
+
+    h.agent.ask_user = answer
+    await h.run()
+    assert len(asked) == 2 and "Something else entirely" in asked[1]  # ticking off asked nothing
+
+
+async def test_goal_mode_ignores_a_plan_left_over_from_an_earlier_request(harness):
+    h = harness([reply("just an answer")], mode="goal")
+    h.session.meta["plan"] = THREE
+    h.store.save_session(h.session)
+    assert await h.run("something unrelated") == "done"
+    assert len(h.fake.requests) == 1 and not h.of("notice")

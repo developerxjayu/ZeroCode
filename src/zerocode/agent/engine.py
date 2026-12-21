@@ -58,6 +58,7 @@ class _Run:
     changes: dict = field(default_factory=dict)
     recent: list = field(default_factory=list)  # signatures of recent tool calls
     noticed: set = field(default_factory=set)
+    plan_touched: bool = False  # the agent saved a checklist during this run
 
     @property
     def ai(self) -> AIConfig:
@@ -221,6 +222,7 @@ class Agent:
         else:
             run.session.meta.pop("plan", None)
         self.store.save_session(run.session)
+        run.plan_touched = True
         was_open, is_open = bool(plan_module.open_items(before)), bool(plan_module.open_items(items))
         self._event("plan", plan=items, fresh=is_open and not was_open,
                     finished=was_open and not is_open and bool(items))
@@ -291,17 +293,21 @@ class Agent:
             elif completion.finish_reason == "content_filter":
                 self._notice(run, "The provider's content filter stopped this reply.")
             open_plan = plan_module.open_items(self.plan_of(run.session))
-            if open_plan and not last and run.unattended:
+            # Only a checklist this run worked on holds Goal mode back; an old one left over from an
+            # earlier request must not steer a new task.
+            if open_plan and not last and run.unattended and run.plan_touched:
                 # Goal mode: the run is not over while the checklist still has open items.
                 if nudges < MAX_PLAN_NUDGES:
                     nudges += 1
-                    listing = "\n".join(f"- {item['text']}" for item in open_plan[:10])
+                    # No item text here: it is the model's own (possibly web-derived) wording and must
+                    # not be repeated with a user's authority.
                     self.store.add_message(run.session.id, "user", {
                         "role": "user", "hidden": True,
-                        "content": "The task checklist still has open items:\n" + listing +
-                                   "\nContinue with them. If one is already finished, check it and mark it "
-                                   "done; if it cannot or should not be done, mark it skipped and say why. "
-                                   "Do not claim anything is done that you did not verify."})
+                        "content": f"The task checklist still has {len(open_plan)} open item(s). Carry on "
+                                   "only with what the user asked for. If an item is already finished, check "
+                                   "it and mark it done; if it was not asked for or cannot be done, mark it "
+                                   "skipped and say why. Do not claim anything is done that you did not "
+                                   "verify."})
                     continue
                 self._notice(run, f"Goal mode stopped with {len(open_plan)} checklist item(s) still open: "
                                   + "; ".join(item["text"] for item in open_plan[:5]) + ".")

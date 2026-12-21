@@ -115,8 +115,13 @@ after the history, on every request.
 - **Goal mode** does not end while items are open: the agent is reminded up to two times, then stops
   and says which items are not done. In Build mode a plan left unfinished is shown honestly
   ("1 of 4 finished, 3 not done").
-- Settings → General → **Approve the plan first** (OFF by default): after a new plan is made, a
-  question asks "Start / Change the plan" before any work. Not used in Goal mode.
+- Settings → General → **Approve the plan first** (OFF by default): when the agent makes a new plan
+  (or one with new work in it), a question asks "Start / Change the plan"; your answer is passed to
+  the agent, and closing the question counts as *not approved*. This is a pause the agent is told
+  to respect, **not** a gate the app enforces: file changes and commands still go through the normal
+  permission prompts. Not used in Goal mode.
+- The checklist is the agent's own record, so the app treats its wording as untrusted: your latest
+  message always wins over it, and Goal mode only holds a run back for a checklist made in that run.
 - The agent is told to tick an item only after a tool result showed it worked. That is a rule it
   follows, not something the app can prove, so read the list as the agent's claim.
 

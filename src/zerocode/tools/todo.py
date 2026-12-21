@@ -59,16 +59,22 @@ class TodoTool(Tool):
         if not items:
             return ToolResult(True, "The plan was cleared.", "plan cleared")
         text = f"Plan saved: {plans.summary(items)}." + ("".join(f" {n}" for n in notes))
-        fresh = not plans.open_items(before)  # a new plan, not an update of the one under way
-        if ctx.approve_plan and ctx.ask is not None and fresh and plans.open_items(items):
+        # Ask when the list holds work the user has not seen: a new plan, or one whose open items
+        # differ from the saved ones. Only ticking things off does not ask again.
+        seen = {item["text"] for item in before}
+        fresh = any(item["text"] not in seen for item in plans.open_items(items))
+        if ctx.approve_plan and ctx.ask is not None and fresh:
             answer = await ctx.ask(approval_text(items), [START, CHANGE])
-            if answer is not None and answer != START:
+            if answer is None:
+                text += (" The user did not approve the plan. Do not start: ask what to change, then update "
+                         "the plan.")
+            elif answer != START:
                 if answer == CHANGE:
                     text += (" The user wants the plan changed but did not say how: ask what to change, then "
                              "update the plan before doing any work.")
                 else:
                     text += (f" The user wants changes: {answer[:1000]}. Update the plan with todo, then "
                              "continue.")
-            elif answer == START:
+            else:
                 text += " The user approved the plan. Go ahead."
         return ToolResult(True, text, self.summary({"items": items}))
