@@ -106,8 +106,8 @@ the conversation), so **context compaction cannot lose it**, and it is sent to t
 after the history, on every request.
 
 - A one-line strip above the text box shows `Plan 3/7 · current step`. Tap it for the full list
-  (✓ done, ◉ working on, ○ waiting, – skipped) and a **Clear plan** button. You cannot edit single
-  items: tell the agent in the chat. A card appears in the chat when a plan starts and when it is
+  (✓ done, ◉ working on, ○ waiting, – skipped). The list is read-only for you: to change or drop
+  it, tell the agent in the chat. A card appears in the chat when a plan starts and when it is
   finished; later updates only change the strip.
 - It is kept per chat: it comes back when you reopen the chat or tap its tab, and goes away with the
   chat or a hard reset. It is also available in Ask mode (it only changes ZeroCode's own notes,

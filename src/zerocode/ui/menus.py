@@ -818,7 +818,7 @@ async def permissions_menu(app) -> None:
 
 
 async def plan_menu(app) -> None:
-    """The full checklist; read-only for the user, who can clear it."""
+    """The full checklist. Only the agent changes it; the user reads it."""
     selected = None
     while True:
         items = app.plan_items()
@@ -828,13 +828,10 @@ async def plan_menu(app) -> None:
         rows = [Item(str(number), f"{plan_module.MARKS[item['status']]} {item['text']}")
                 for number, item in enumerate(items)]
         choice = await app.ask(Menu(f"Plan · {done} of {total} finished", rows, selected=selected,
-                                    search=False, button=("Clear plan", "clear"),
+                                    search=False,
                                     footer="✓ done  ◉ working on  ○ waiting  – skipped. "
                                            "To change the plan, tell the agent."))
         if choice is None:
-            return
-        if choice == "clear":
-            app.clear_plan()
             return
         selected = choice
 

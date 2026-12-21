@@ -416,11 +416,6 @@ class ZeroCodeApp(App):
                                                                " · finished") + "  ›"))
             strip.set_class(not current, "finished")
 
-    def clear_plan(self) -> None:
-        if self.session and self.session.meta.pop("plan", None) is not None:
-            self.store.save_session(self.session)
-        self.refresh_plan()
-
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if isinstance(event.text_area, Composer) and self.screen is self.screen_stack[0]:
             self.refresh_action()

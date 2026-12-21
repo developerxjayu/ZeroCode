@@ -226,19 +226,17 @@ async def test_the_strip_the_card_and_the_popup(project):
         assert strip(app)[0]
 
 
-async def test_clear_plan_button_removes_it_for_good(project):
-    app = make_app(project, [reply(calls=[todo(THREE)]), reply("ok"), reply("later")])
+async def test_the_popup_has_no_way_for_the_user_to_clear_the_plan(project):
+    app = make_app(project, [reply(calls=[todo(THREE)]), reply("ok")])
     async with app.run_test(size=(60, 30)) as pilot:
         await send(pilot, "go")
         await finished(pilot)
         await pilot.click("#plan")
         await popup(pilot, "Plan ·")
-        await pilot.click("#menu-button")
-        await until(pilot, lambda: not strip(app)[0], "the strip to go")
-        assert "plan" not in app.session.meta
-        await send(pilot, "again")
-        await finished(pilot)
-        assert not plan_note(app.fake.requests[-1])
+        assert not app.screen.query("#menu-button") and not hasattr(app, "clear_plan")
+        await pilot.press("escape")
+        await pilot.pause()
+        assert strip(app)[0] and app.session.meta["plan"] == THREE
 
 
 async def test_a_finished_plan_shows_in_green_and_reopens_with_the_chat(project):
