@@ -27,6 +27,7 @@ KEYS = (
     ("ctrl+e", "show or hide the latest agent steps"),
     ("ctrl+n", "new chat (the + in the top bar does the same)"),
     ("ctrl+q", "quit"),
+    ("end end", "quit (End twice, same as ctrl+q)"),
     ("esc", "close a popup or go back"),
 )
 MENU = (

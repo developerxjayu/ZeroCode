@@ -36,6 +36,7 @@ SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 MAX_RENDERED = 200
 MAX_ATTACHED = 4
 MAX_TABS = 8
+END_WINDOW = 1.5  # seconds in which a second End press quits
 TAB_NAME = 16
 # How a run can end with work left to do.
 RESUMABLE = ("cancelled", "error", "max_steps", "running")
@@ -98,6 +99,8 @@ class ZeroCodeApp(App):
         # Esc reaches here when something other than the input has focus (a steps
         # line you tapped, say). Popups and the input handle Esc before this.
         Binding("escape", "escape_key", "Stop", show=False),
+        # End twice quits, like ctrl+q. In the text box End still moves the cursor first.
+        Binding("end", "end_key", "Quit", show=False),
     ]
 
     def __init__(self, workdir: Path | None = None, client: ProviderClient | None = None,
@@ -120,6 +123,7 @@ class ZeroCodeApp(App):
         self._worker = None
         self._events: asyncio.Queue = asyncio.Queue()
         self._stop_armed = 0.0
+        self._quit_armed = 0.0
         self._steps = (0, self.settings.ai.max_steps)
         self._activity = ""
         self._frame = 0
@@ -497,7 +501,7 @@ class ZeroCodeApp(App):
     # -- actions -------------------------------------------------------------
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         if action in ("menu", "menu_home", "model", "thinking", "new_chat", "steps", "continue", "attach",
-                      "escape_key"):
+                      "escape_key", "end_key"):
             return self.screen is self.screen_stack[0]
         if action == "stop_or_quit":
             return not isinstance(self.screen, EditorScreen)  # ctrl+c copies there
@@ -537,6 +541,19 @@ class ZeroCodeApp(App):
 
     def action_escape_key(self) -> None:
         self.on_composer_stop()
+
+    async def action_end_key(self) -> None:
+        """End pressed twice within a moment quits, the same as ctrl+q."""
+        now = time.monotonic()
+        if now < self._quit_armed:
+            self._quit_armed = 0.0
+            await self.action_quit()
+        else:
+            self._quit_armed = now + END_WINDOW
+            self.notify("Press End again to quit.", markup=False, timeout=END_WINDOW)
+
+    async def on_composer_end_key(self) -> None:
+        await self.action_end_key()
 
     def action_new_chat(self) -> None:
         self.new_chat(self.project)

@@ -43,6 +43,7 @@ Until this branch is merged, clone with `-b feature/zerocode-agent`.
 | Ctrl+N | New chat |
 | Esc | Back. While the agent runs, press twice to stop it |
 | Ctrl+Q | Quit |
+| End End | Quit (End twice within 1.5 s) |
 
 Everything under the input box is also tappable.
 
@@ -168,6 +169,8 @@ repositories you need, and only then.
 - **Projects → a project → Custom Instruction** sets instructions for every chat of that project,
   kept inside ZeroCode (not a file in the project), added after any `AGENTS.md`.
 - Esc Esc stops the agent wherever the focus is; Ctrl+C always does too.
+- End twice (within 1.5 s) quits, the same as Ctrl+Q; the first End still moves the cursor to the end of
+  the line. A file with unsaved changes in the editor still asks first.
 
 ## Continue, files and keys
 

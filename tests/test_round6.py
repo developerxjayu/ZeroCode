@@ -312,3 +312,32 @@ async def test_goal_mode_ignores_a_plan_left_over_from_an_earlier_request(harnes
     h.store.save_session(h.session)
     assert await h.run("something unrelated") == "done"
     assert len(h.fake.requests) == 1 and not h.of("notice")
+
+
+# -- End twice quits ------------------------------------------------------------------------
+async def test_end_twice_quits_but_one_end_only_moves_the_cursor(project):
+    app = make_app(project)
+    async with app.run_test(size=(60, 30)) as pilot:
+        box = app.main.query_one("Composer")
+        box.text = "hello"
+        box.move_cursor((0, 0))
+        await pilot.press("end")
+        assert box.cursor_location == (0, 5) and app.is_running and app._quit_armed > 0
+        app._quit_armed = 0.0  # the moment passed: one more End is a first press again
+        await pilot.press("end")
+        assert app.is_running
+        await pilot.press("end")
+        await pilot.pause(0.2)
+    assert app.return_code == 0 and not app.is_running
+
+
+async def test_end_in_a_popup_does_not_count_towards_quitting(project):
+    from zerocode.ui import menus
+
+    app = make_app(project)
+    async with app.run_test(size=(60, 30)) as pilot:
+        app.flow(menus.main_menu(app))
+        await popup(pilot, "Menu")
+        await pilot.press("end", "end")
+        await pilot.pause(0.2)
+        assert app.is_running

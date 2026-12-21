@@ -44,6 +44,9 @@ class Composer(TextArea):
     class CycleMode(Message):
         pass
 
+    class EndKey(Message):
+        pass
+
     def __init__(self, **kwargs):
         super().__init__(soft_wrap=True, show_line_numbers=False, compact=True,
                          highlight_cursor_line=False, placeholder="Ask anything...", **kwargs)
@@ -62,6 +65,8 @@ class Composer(TextArea):
         elif key == "tab":
             self.post_message(self.CycleMode())
         else:
+            if key == "end":  # still moves the cursor; pressing it twice quits (see the app)
+                self.post_message(self.EndKey())
             await super()._on_key(event)
 
 
