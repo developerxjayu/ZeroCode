@@ -105,9 +105,9 @@ once connected (name, bio, repositories, the token's access and the project's re
 `git remote origin`). A white **Connect** button offers:
 
 - **Browser login** (recommended; needs `pkg install gh`): ZeroCode runs `gh auth login --web` for
-  you and answers all of gh's questions itself. It shows the one-time code with **Open browser** and
-  **Copy code** buttons; approve it on github.com and the popup closes. gh works in a private folder
-  that is deleted afterwards (also after a crash, on the next start), and the token is kept only in
+  you and answers all of gh's questions itself. It shows the one-time code with a small copy button
+  beside it, an **Open browser** button and a **Cancel** button; approve it on github.com and the
+  popup closes. gh works in a private folder that is deleted afterwards (also after a crash, on the next start), and the token is kept only in
   ZeroCode's own 600-mode credentials file. Without the Termux:API app, open
   github.com/login/device yourself and copy the code by hand.
 - **Access token**: paste one (*github.com/settings/tokens*; classic with `repo`, or fine-grained for

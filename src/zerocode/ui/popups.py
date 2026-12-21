@@ -274,12 +274,13 @@ class LoginPopup(Popup):
         with Vertical(classes="popup-box"):
             yield self.header("Connect GitHub")
             yield Static("Starting the login…", id="login-status", classes="popup-help", markup=False)
-            yield Static("", id="login-code", markup=False)
+            with Horizontal(id="login-code-row"):
+                yield Button("❐", id="copy", compact=True, disabled=True)  # copy the code
+                yield Static("", id="login-code", markup=False)
             yield Static("", id="login-url", classes="popup-help", markup=False)
             with Horizontal(classes="login-buttons"):
                 yield Button("Open browser", id="open", classes="connect-button", compact=True, disabled=True)
-                yield Button("Copy code", id="copy", compact=True, disabled=True)
-            yield Static("esc cancels", classes="popup-help login-foot", markup=False)
+                yield Button("Cancel", id="cancel", compact=True)
 
     def on_mount(self) -> None:
         self.set_class(self.size.height < 20, "tight")  # a phone held sideways
@@ -309,6 +310,9 @@ class LoginPopup(Popup):
     @on(Button.Pressed)
     def _pressed(self, event: Button.Pressed) -> None:
         event.stop()
+        if event.button.id == "cancel":
+            self.dismiss(None)
+            return
         job = self.opener if event.button.id == "open" else self.copier
 
         async def run() -> None:

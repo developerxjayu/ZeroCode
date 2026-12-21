@@ -763,3 +763,24 @@ async def test_a_rejected_token_is_not_described_as_connected(project):
         await open_github(pilot, app)
         text = body_text(app)
         assert "did not return your profile" in text and "Connected," not in text and TOKEN not in text
+
+
+async def test_login_popup_layout_small_copy_button_by_the_code_and_a_cancel_button(project, tmp_path, monkeypatch):
+    login_gh(tmp_path, monkeypatch)
+    app = make_app(project)
+    async with app.run_test(size=(44, 34)) as pilot:
+        await start_browser_login(pilot, app)
+        await pilot.pause()
+        screen = app.screen
+        copy, code = screen.query_one("#copy", Button), screen.query_one("#login-code", Static)
+        assert copy.region.width <= 6 and copy.region.right <= code.region.x  # small, left of the code
+        assert abs(copy.region.y - code.region.y) <= 1
+        texts = [str(w.render()) for w in screen.query(Static)] + [str(b.label) for b in screen.query(Button)]
+        assert "esc cancels" not in " ".join(texts) and "Copy code" not in texts  # no extra text
+        assert [str(b.label) for b in screen.query(".login-buttons Button")] == ["Open browser", "Cancel"]
+        assert any("esc" in str(w.render()) for w in screen.query(".popup-head *"))  # the top "esc" stays
+        screen.query_one("#copy", Button).press()
+        await until(pilot, lambda: "copy" in str(screen.query_one("#login-status", Static).render()).lower(), "copy")
+        screen.query_one("#cancel", Button).press()  # the Cancel button closes it, like esc
+        await until(pilot, lambda: not isinstance(app.screen, LoginPopup), "the popup to close")
+        assert not app.secrets.get("github") and not (data_dir() / "gh-login").exists()

@@ -115,13 +115,16 @@ ModalScreen { align: center middle; background: #000000 65%; }
 .login-buttons { height: auto; }
 .login-buttons Button { width: 1fr; margin: 1 1 0 0; }
 .login-buttons .connect-button { margin: 1 1 0 0; width: 1fr; }
-#login-code {
-    height: 3; content-align: center middle; text-align: center; text-style: bold; color: #f5a97f;
-    background: #101010; margin: 1 1 0 1;
+#login-code-row { height: 3; margin: 1 1 0 1; background: #101010; }
+#login-code-row #copy, #login-code-row #copy:focus, #login-code-row #copy:hover {
+    width: 5; min-width: 5; height: 3; margin: 0; padding: 1 1; background: #0a0a0a; color: #e0e0e0; border: none;
 }
+#login-code-row #copy:disabled { color: #555555; }
+#login-code { width: 1fr; height: 3; content-align: center middle; text-align: center; text-style: bold; color: #f5a97f; }
 #login-url { text-align: center; margin-top: 1; }
-LoginPopup.tight #login-url, LoginPopup.tight .login-foot { display: none; }
-LoginPopup.tight #login-code { height: 1; margin-top: 0; }
+LoginPopup.tight #login-url { display: none; }
+LoginPopup.tight #login-code-row { height: 1; margin-top: 0; }
+LoginPopup.tight #login-code, LoginPopup.tight #login-code-row #copy { height: 1; padding: 0 1; }
 LoginPopup.tight .connect-button { margin-top: 0; }
 LoginPopup.tight .login-buttons Button { margin-top: 0; }
 .popup-help { height: auto; max-height: 4; color: #808080; padding: 0 1; }
