@@ -1,0 +1,154 @@
+Screen { background: #0a0a0a; color: #e0e0e0; }
+
+/* ---- main screen ---------------------------------------------------- */
+#tabbar { height: 1; background: #101010; }
+#tab-list { width: 1fr; height: 1; scrollbar-size: 0 0; overflow-y: hidden; }
+.tab { width: auto; padding: 0 1; color: #808080; margin-right: 1; }
+.tab:hover { color: #e0e0e0; }
+.tab.active { color: #f0f0f0; background: #232323; text-style: bold; }
+#new-tab { width: 3; content-align: center middle; color: #7aa2f7; text-style: bold; }
+#new-tab:hover { text-style: bold reverse; }
+Screen.short #tabbar { display: none; }
+#top-space, #bottom-space { height: 1fr; }
+#bottom-space { height: 2fr; }
+#logo { width: 100%; height: auto; text-align: center; margin-bottom: 1; }
+#log {
+    height: 1fr; padding: 0 1; scrollbar-size-vertical: 1;
+    scrollbar-color: #333333; scrollbar-background: #0a0a0a;
+}
+#composer-box {
+    height: auto; margin: 0 2; max-width: 90; padding: 1 1 0 1;
+    background: #161616; border-left: solid #7aa2f7;
+}
+#composer-box.goal { border-left: solid #ed8796; }
+#input-row { height: auto; }
+#composer {
+    width: 1fr; height: auto; max-height: 6; min-height: 1; background: #161616; border: none;
+    padding: 0;
+}
+#attach {
+    width: 3; margin-right: 1; content-align: center middle; background: #2a2a2a;
+    color: #e0e0e0; text-style: bold;
+}
+#action {
+    width: auto; min-width: 3; margin-left: 1; padding: 0 1; content-align: center middle;
+    background: #7aa2f7; color: #0a0a0a; text-style: bold;
+}
+#action.idle { background: #2a2a2a; color: #606060; }
+#action.stop { background: #ed8796; }
+#action.follow { background: #f5a97f; }
+#attach:hover, #action:hover { text-style: bold reverse; }
+#queued { height: auto; color: #f5a97f; margin-bottom: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+#attached { height: auto; color: #a6da95; margin-bottom: 1; }
+#composer:focus { border: none; }
+#chips { height: 1; margin: 1 0; }
+#chips Chip { width: auto; }
+#chip-mode { color: #7aa2f7; text-style: bold; }
+#chip-mode.ask { color: #f5a97f; }
+#chip-mode.goal { color: #ed8796; }
+#chip-model { color: #e0e0e0; }
+#chip-provider, #chip-thinking, .sep { color: #808080; }
+#chip-thinking.on { color: #f5a623; text-style: bold; }
+.sep { width: auto; }
+#statusbar { height: 1; padding: 0 1; margin-top: 1; }
+#status { width: 1fr; color: #808080; text-wrap: nowrap; text-overflow: ellipsis; }
+#usage { width: auto; color: #808080; margin-left: 1; }
+#menu-hint { width: auto; color: #aaaaaa; margin-left: 1; }
+
+Screen.home #log { display: none; }
+Screen.home #composer-box { align-horizontal: center; margin: 0 4; }
+Screen.home #home-wrap { align-horizontal: center; }
+Screen.chat #top-space, Screen.chat #bottom-space, Screen.chat #logo { display: none; }
+Screen.chat #composer-box { max-width: 100%; margin: 0 1; }
+#home-wrap { height: auto; }
+Screen.short #logo { display: none; }
+Screen.short #chips { margin: 0; }
+Screen.short #statusbar { margin-top: 0; }
+Screen.narrow #composer-box { margin: 0; }
+Screen.narrow #usage, Screen.narrow .wide-only, Screen.narrow #chip-provider { display: none; }
+
+/* ---- conversation --------------------------------------------------- */
+#flow { height: auto; }
+.user-message {
+    background: #161616; border-left: solid #7aa2f7; padding: 0 1; margin: 1 0 0 0; height: auto;
+}
+.assistant { margin: 1 0 0 0; padding: 0; background: transparent; }
+.assistant MarkdownFence { margin: 0 0 1 0; max-height: 30; }
+.steps { height: auto; margin: 1 0 0 0; }
+.steps-header { height: auto; color: #808080; }
+.steps-header:hover, .steps-header:focus { color: #e0e0e0; background: #222222; }
+.steps-body { height: auto; padding: 0 0 0 2; }
+.thinking, .tool { background: transparent; border: none; padding: 0; margin: 0; }
+.thinking > CollapsibleTitle, .tool > CollapsibleTitle { color: #808080; padding: 0; }
+.tool > CollapsibleTitle:focus, .thinking > CollapsibleTitle:focus { background: #222222; }
+.tool.tool-failed > CollapsibleTitle { color: #ed8796; }
+.tool > Contents, .thinking > Contents { padding: 0 0 0 2; }
+.tool-body { height: auto; color: #b0b0b0; }
+.thinking-body { color: #707070; height: auto; }
+.note { height: auto; color: #808080; margin: 1 0 0 0; }
+.note-error { color: #ed8796; }
+.note-warn { color: #eed49f; }
+.note-plan { color: #a6adc8; margin: 1 0 0 0; padding: 0 1; background: #161616; }
+#plan { height: auto; color: #7aa2f7; margin-bottom: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+#plan.finished { color: #a6da95; }
+Screen.short #plan { margin-bottom: 0; }
+
+/* ---- popups ---------------------------------------------------------- */
+ModalScreen { align: center middle; background: #000000 65%; }
+.popup-box {
+    width: 66; max-width: 96%; height: auto; max-height: 92%; background: #141414; padding: 1 1;
+}
+.popup-head { height: 1; margin-bottom: 1; }
+.popup-title { width: 1fr; text-style: bold; padding-left: 1; }
+.popup-esc { width: auto; color: #808080; padding-right: 1; }
+.popup-search, .popup-search:focus {
+    border: none; height: 1; padding: 0 1; background: #141414; margin-bottom: 1;
+}
+.popup-list, .popup-list:focus {
+    border: none; background: #141414; height: auto; max-height: 1fr; padding: 0;
+    scrollbar-size-vertical: 1;
+}
+.popup-list > .option-list--option { padding: 0 1; }
+.popup-list > .option-list--option-highlighted { background: #f5a97f; color: #111111; text-style: bold; }
+.popup-list:focus > .option-list--option-highlighted { background: #f5a97f; color: #111111; }
+.connect-button, .connect-button:focus, .connect-button:hover {
+    width: 100%; height: 1; margin: 1 0 0 0; background: #f2f2f2; color: #0a0a0a; text-style: bold;
+    border: none; padding: 0;
+}
+.connect-button:disabled { background: #444444; color: #888888; }
+.login-buttons { height: auto; }
+.login-buttons Button { width: 1fr; margin: 1 1 0 0; }
+.login-buttons .connect-button { margin: 1 1 0 0; width: 1fr; }
+#login-code-row { height: 3; margin: 1 1 0 1; background: #101010; }
+#login-code-row #copy, #login-code-row #copy:focus, #login-code-row #copy:hover {
+    width: 5; min-width: 5; height: 3; margin: 0; padding: 1 1; background: #0a0a0a; color: #e0e0e0; border: none;
+}
+#login-code-row #copy:disabled { color: #555555; }
+#login-code { width: 1fr; height: 3; content-align: center middle; text-align: center; text-style: bold; color: #f5a97f; }
+#login-url { text-align: center; margin-top: 1; }
+LoginPopup.tight #login-url { display: none; }
+LoginPopup.tight #login-code-row { height: 1; margin-top: 0; }
+LoginPopup.tight #login-code, LoginPopup.tight #login-code-row #copy { height: 1; padding: 0 1; }
+LoginPopup.tight .connect-button { margin-top: 0; }
+LoginPopup.tight .login-buttons Button { margin-top: 0; }
+.popup-help { height: auto; max-height: 4; color: #808080; padding: 0 1; }
+.popup-body { height: auto; max-height: 12; padding: 0 1; margin-bottom: 1; background: #101010; }
+.form-fields { height: auto; max-height: 1fr; padding: 0 1; }
+.form-label { color: #7aa2f7; margin-top: 1; }
+.form-fields Input, .form-fields Input:focus {
+    border: none; height: 1; padding: 0 1; background: #222222;
+}
+.form-fields Input:focus { background: #2e2e2e; }
+.form-error { color: #ed8796; padding: 0 1; height: auto; }
+.form-buttons { height: 1; padding: 0 1; }
+.form-buttons Button { margin-right: 2; }
+.help-box { width: 72; max-height: 96%; }
+.help-text { height: auto; max-height: 1fr; padding: 0 1; scrollbar-size-vertical: 1; }
+
+/* ---- editor ----------------------------------------------------------- */
+#editor-head { height: 1; padding: 0 1; background: #161616; }
+#editor-name { width: 1fr; text-style: bold; text-wrap: nowrap; text-overflow: ellipsis; }
+#editor-bar { height: 1; padding: 0 1; background: #161616; }
+#editor-bar Button { margin-right: 2; min-width: 8; }
+#editor-hint { width: 1fr; color: #808080; }
+#editor { border: none; height: 1fr; padding: 0; }

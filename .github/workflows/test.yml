@@ -1,0 +1,50 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e '.[dev]'
+      - run: python -m pytest -q
+
+  # Real network calls to the services that need no key. Outside services can
+  # fail for their own reasons, so this job does not block.
+  live:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e '.[search]'
+      - run: python scripts/live_check.py
+
+  # The real Termux userland (Bionic libc, Termux paths, Termux's Python) on an
+  # ARM64 runner. It is a container, not a phone: no touch or soft keyboard.
+  termux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install and test inside Termux
+        run: |
+          # The container's unprivileged user needs to read and write the checkout.
+          sudo chmod -R a+rwX "$GITHUB_WORKSPACE"
+          timeout 2100 docker run --init --rm -v "$GITHUB_WORKSPACE:/src" termux/termux-docker:aarch64 \
+            bash /src/scripts/termux-ci.sh
