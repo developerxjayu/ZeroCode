@@ -162,3 +162,11 @@ async def test_a_saved_key_typed_into_the_chat_is_not_stored(harness):
     stored = json.dumps([m.data for m in h.store.messages(h.session.id)]) + h.session.title
     assert "abcdefghijklmnop" not in stored and "[redacted]" in stored
     assert "abcdefghijklmnop" not in json.dumps(h.fake.requests)
+
+
+def test_a_data_folder_with_a_common_name_does_not_block_unrelated_full_paths(ctx, tmp_path):
+    other = tmp_path / "other" / "data"  # the fixture's data folder is also called "data"
+    assert "external" in categories(classify_command(f"cat {other}/x", ctx))
+    for command in (f"cat {ctx.data_dir}/credentials.json", "cd ..; cat data/credentials.json"):
+        with pytest.raises(ToolError, match="private"):
+            classify_command(command, ctx)

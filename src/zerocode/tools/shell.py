@@ -92,7 +92,10 @@ def _outside_paths(command: str, ctx: ToolContext, depth: int = 0) -> tuple[list
             expanded = part.replace("${HOME}", home).replace("$HOME", home)
             expanded = expanded.replace("${PWD}", str(ctx.root)).replace("$PWD", str(ctx.root))
             expanded = os.path.expanduser(expanded)
-            if ctx.data_dir.name in expanded.split("/"):
+            # The folder's name catches relative ways in ("cd; cat .zerocode/…"). A full path is judged
+            # by where it leads (below): a data folder called "data" must not block all of /data on Termux.
+            if ctx.data_dir.name in expanded.split("/") and \
+                    (ctx.data_dir.name.startswith(".") or not os.path.isabs(expanded)):
                 private = True
             if any(c in expanded for c in "*?["):  # a wildcard may match the private folder
                 pattern = expanded if os.path.isabs(expanded) else \
