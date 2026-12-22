@@ -115,7 +115,8 @@ def answer_form(question: str) -> Form:
 GOAL_WARNING = (
     "The agent will run every command without asking, including ones that delete files, anywhere "
     "Termux can reach. It retries without limit and works until the goal is done or you stop it "
-    "(esc esc). A web page or file it reads could try to steer it.")
+    "(esc esc). A web page or file it reads could try to steer it, and a command can read "
+    "anything your Termux user can, your saved keys included.")
 
 
 async def mode_menu(app) -> None:

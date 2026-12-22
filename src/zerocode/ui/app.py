@@ -10,11 +10,10 @@ from pathlib import Path
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.content import Content
 from textual.screen import Screen
 from textual.widgets import Markdown, Static, TextArea
 
-from .. import attachments, config, reset
+from .. import attachments, reset
 from ..agent import Agent, Event, PermissionRequest
 from .. import plan as plan_module
 from ..agent.prompts import CONTINUE

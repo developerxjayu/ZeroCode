@@ -9,6 +9,8 @@ comes back from GitHub (issues, comments, pull requests) is untrusted.
 from __future__ import annotations
 
 import asyncio
+import glob
+import itertools
 import json
 import os
 import re
@@ -55,6 +57,17 @@ def git_credentials(env: dict) -> None:
         GIT_CONFIG_VALUE_1='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f')
 
 
+def _body_destroys(method: str, path: str, body) -> bool:
+    """A change through the REST tool that can lose data although it is not a DELETE."""
+    body = body if isinstance(body, dict) else {}
+    if path.split("?")[0].strip("/") == "graphql":
+        query = str(body.get("query", ""))
+        return "mutation" in query and bool(GRAPHQL_DESTROYS.search(query + json.dumps(body.get("variables"))))
+    if "/git/refs" in path and method in ("PATCH", "PUT"):
+        return bool(body.get("force"))
+    return False
+
+
 def check_path(path) -> str:
     """An API path such as /repos/owner/name/issues?state=open, or a ToolError."""
     if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
@@ -98,6 +111,8 @@ class _GithubApi(Tool):
         needs = [("github_write", f"{method} {path}")]
         if method == "DELETE":
             needs.append(("github_delete", f"DELETE {path}"))
+        elif _body_destroys(method, path, args.get("body")):
+            needs.append(("github_delete", f"{method} {path}"))
         return needs
 
     async def run(self, args, ctx):
@@ -179,10 +194,18 @@ class GithubApiTool(_GithubApi):
 
 
 # -- the gh program ----------------------------------------------------------------
+# Only these gh commands run. Everything else is refused, including aliases ("ext", "cs") and anything a
+# later gh adds: aliases, extensions and codespaces run other code, and auth can reveal the login.
+ALLOWED = {"api", "attestation", "cache", "gist", "gpg-key", "issue", "label", "org", "pr", "project",
+           "release", "repo", "ruleset", "run", "search", "secret", "ssh-key", "status", "variable",
+           "workflow"}
 BLOCKED = {"auth": "it can reveal or change the saved login",
            "config": "it can change where requests go", "extension": "extensions run unknown code",
+           "extensions": "extensions run unknown code", "ext": "extensions run unknown code",
            "alias": "aliases can run shell commands", "completion": "not useful here",
-           "browse": "there is no browser", "codespace": "codespaces open shells elsewhere"}
+           "browse": "there is no browser", "codespace": "codespaces open shells elsewhere",
+           "cs": "codespaces open shells elsewhere"}
+NESTED = {"deploy-key", "autolink", "gitignore", "license"}  # "gh repo deploy-key delete"
 READ_VERBS = {"list", "view", "status", "diff", "checks", "ls", "search"}
 DESTRUCTIVE_VERBS = {"delete", "remove", "transfer", "archive", "unarchive"}
 HOST_OK = {"github.com", "www.github.com"}
@@ -277,10 +300,22 @@ def classify_gh(args: list, ctx: ToolContext) -> list[tuple[str, str]]:
         raise ToolError("“args” must be a list of strings, for example [\"pr\", \"list\"].")
     if len(args) > 60 or any(len(a) > 5000 or re.search(r"[\x00\n\r]", a) for a in args):
         raise ToolError("An argument is too long or contains a line break. Use the body option for text.")
-    positional = [a for a in args if not a.startswith("-")]
-    group = positional[0] if positional else ""
+    group = args[0]
     if group in BLOCKED:
         raise ToolError(f"gh {group} is not available: {BLOCKED[group]}.")
+    if group not in ALLOWED:
+        raise ToolError("The command comes first, for example [\"pr\", \"list\"]. Allowed: "
+                        + ", ".join(sorted(ALLOWED)) + ".")
+    # gh reads "gh pr -R list merge" as "pr merge", so the subcommand must directly follow the command
+    # or the call could be classified as something it is not.
+    verb = args[1] if len(args) > 1 else ""
+    if group not in ("api", "search", "status") and verb.startswith("-") and verb not in ("--help", "-h"):
+        raise ToolError(f"Put the subcommand right after “{group}”, before any option.")
+    words = [verb]
+    if verb in NESTED and len(args) > 2:
+        if args[2].startswith("-"):
+            raise ToolError(f"Put the subcommand right after “{verb}”, before any option.")
+        words.append(args[2])
     for arg in args:
         flag = arg.split("=", 1)[0]
         if flag in ("--hostname", "--with-token"):
@@ -293,8 +328,7 @@ def classify_gh(args: list, ctx: ToolContext) -> list[tuple[str, str]]:
         if _private_arg(arg, ctx):
             raise ToolError("Access to ZeroCode's private data is blocked.")
     detail = ("gh " + " ".join(args))[:300]
-    verbs = positional[1:2]
-    verb = verbs[0] if verbs else ""
+    positional = [a for a in args if not a.startswith("-")]
     # files that would be sent to GitHub, and folders gh would write into
     extra: list[tuple[str, str]] = []
     for index, arg in enumerate(args):
@@ -313,30 +347,82 @@ def classify_gh(args: list, ctx: ToolContext) -> list[tuple[str, str]]:
         if method == "GET" and not unknown:
             return [("github_read", detail)] + extra
         needs = [("github_write", detail)]
-        if method == "DELETE" or unknown:
+        if method == "DELETE" or unknown or _api_args_destroy(args, method):
             needs.append(("github_delete", detail))
         return needs + extra
+    extra += _outside_files(args[2:] if group != "search" else [], ctx)
     if group in ("search", "status") or verb in READ_VERBS:
         return [("github_read", detail)] + extra
-    if verb == "clone" or group == "clone":
+    if verb == "clone" and group in ("repo", "gist"):
         if "--" in args:
             raise ToolError("Extra git options for clone are not supported; run git clone with the shell tool.")
-        target = [a for a in positional[2:] if a][:1]
         needs = [("github_read", detail)]
-        if target:
-            needs += ctx.path_needs("write", ctx.resolve(target[0]))
+        for target in positional[3:]:  # after "repo clone OWNER/NAME": the folder to create
+            if target:
+                needs += ctx.path_needs("write", ctx.resolve(target))
         return needs
     needs = [("github_write", detail)]
-    if any(p in DESTRUCTIVE_VERBS or p.startswith("delete") for p in positional[1:3]):
+    if any(w in DESTRUCTIVE_VERBS or "delete" in w for w in words) or _flag_destroys(group, verb, args):
         needs.append(("github_delete", detail))
     return needs + extra
+
+
+def _flag_destroys(group: str, verb: str, args: list) -> bool:
+    """Options that turn an ordinary change into one that removes or overwrites something."""
+    options = [a.split("=", 1)[0] for a in args[2:]]
+    if group == "pr" and verb in ("merge", "close"):
+        return "--delete-branch" in options or any(re.fullmatch(r"-[mrs]*d[mrsd]*", a) for a in args[2:])
+    if group == "repo" and verb == "sync":
+        return "--force" in options
+    if group == "repo" and verb == "edit":
+        return "--visibility" in options
+    return False
+
+
+GRAPHQL_DESTROYS = re.compile(r"(?i)delete|remove|archive|transfer|force|visibility")
+
+
+def _api_args_destroy(args: list, method: str) -> bool:
+    """A gh api change that can lose data although it is not a DELETE."""
+    text = " ".join(args)
+    if any(a.split("?")[0].strip("/") == "graphql" for a in args[1:]):
+        if "=@" in text or "--input" in text:
+            return True  # the query comes from a file that cannot be judged here
+        return "mutation" in text and bool(GRAPHQL_DESTROYS.search(text))
+    return method in ("PATCH", "PUT") and "git/refs" in text  # moving a branch can rewrite history
+
+
+def _outside_files(args: list, ctx: ToolContext) -> list[tuple[str, str]]:
+    """Arguments that are files outside the project: gh would upload them (gist, release, ssh-key…)."""
+    found: dict[str, None] = {}
+    for arg in args:
+        pieces = _path_pieces(arg)
+        for piece in pieces | {p.split("#", 1)[0] for p in pieces}:  # release upload file#label
+            if not piece or len(piece) > 500 or piece.startswith("-"):
+                continue
+            for candidate in {piece, os.path.expanduser(piece)}:
+                if any(c in candidate for c in "*?["):  # gh expands wildcards itself
+                    pattern = candidate if os.path.isabs(candidate) else \
+                        os.path.join(glob.escape(str(ctx.root)), candidate)
+                    matches = itertools.islice(glob.iglob(pattern), 100)
+                else:
+                    matches = [candidate if os.path.isabs(candidate) else os.path.join(ctx.root, candidate)]
+                for match in matches:
+                    if not os.path.exists(match):
+                        continue
+                    if within(Path(match), ctx.data_dir):
+                        raise ToolError("Access to ZeroCode's private data is blocked.")
+                    if not within(Path(match), ctx.root):
+                        found[os.path.normpath(match)] = None
+    return [("external", path) for path in list(found)[:5]]
 
 
 class GhTool(Tool):
     name = "gh"
     description = ("Run the GitHub CLI (gh) with the saved token: pull requests, issues, releases, "
                    "workflows, repository setup. Pass arguments as a list, without the word gh, e.g. "
-                   "[\"pr\", \"create\", \"--title\", \"Fix\", \"--body\", \"…\"]. There is no shell; "
+                   "[\"pr\", \"create\", \"--title\", \"Fix\", \"--body\", \"…\"]. The subcommand comes right "
+                   "after the command and options after it. There is no shell; "
                    "use the shell tool for git. Changes ask the user first.")
     parameters = {"args": {"type": "array", "items": {"type": "string"},
                            "description": "Arguments for gh"},
@@ -428,12 +514,6 @@ async def profile(token: str, transport=None) -> dict:
             "location": str(data.get("location") or ""), "repos": data.get("public_repos"),
             "followers": data.get("followers"), "plan": str(plan.get("name") or ""),
             "scopes": scopes, "rate": response.headers.get("x-ratelimit-remaining")}
-
-
-async def whoami(token: str, transport=None) -> str:
-    info = await profile(token, transport)
-    kind = ("scopes: " + (info["scopes"] or "none")) if info["scopes"] is not None else "fine-grained token"
-    return f"Signed in as {info['login']} ({kind}). Rate limit left: {info['rate'] or '?'}."
 
 
 REMOTE = re.compile(r"^(?:https?://(?:[^/@\s]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)"

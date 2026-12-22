@@ -554,7 +554,6 @@ async def test_many_tabs_scroll_instead_of_overflowing(project):
 # -- review findings --------------------------------------------------------------------
 import time  # noqa: E402
 
-from zerocode.providers import ProviderError  # noqa: E402
 
 
 async def test_a_sent_message_does_not_come_back_as_a_draft(project):

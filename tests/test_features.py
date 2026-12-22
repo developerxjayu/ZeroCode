@@ -6,13 +6,13 @@ import json
 
 import httpx
 import pytest
-from fake import FakeProvider, reply
+from fake import reply
 from test_providers import payload
 from test_ui import finished, make_app, popup, select, send, title, until
 from textual.widgets import OptionList, Static
 
 from zerocode.config import AIConfig
-from zerocode.providers import ModelInfo, Provider, ProviderClient
+from zerocode.providers import ModelInfo, Provider
 from zerocode.providers.adapters import describe_thinking, pick_level, thinking_capability
 from zerocode.providers.catalog import Catalog
 from zerocode.agent import Event

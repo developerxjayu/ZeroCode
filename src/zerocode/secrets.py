@@ -154,12 +154,17 @@ class Secrets:
         for path in leftovers:
             path.unlink(missing_ok=True)
 
-    def redact(self, text: str) -> str:
-        if not text:
-            return text
+    def redact_saved(self, text: str) -> str:
+        """Hide the saved keys themselves (nothing that merely looks like a key)."""
         for key in sorted((k for keys in self._keys.values() for k in keys), key=len, reverse=True):
             if len(key) >= 6:
                 text = text.replace(key, "[redacted]")
+        return text
+
+    def redact(self, text: str) -> str:
+        if not text:
+            return text
+        text = self.redact_saved(text)
         text = _PATTERNS[0].sub("[redacted]", text)
         return _PATTERNS[1].sub(r"\1[redacted]", text)
 

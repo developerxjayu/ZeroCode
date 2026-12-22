@@ -8,7 +8,7 @@ from textual.widgets import OptionList
 from test_ui import finished, make_app, popup, select, send, until
 
 from zerocode.tools import web
-from zerocode.ui.widgets import Composer, StepHeader
+from zerocode.ui.widgets import StepHeader
 
 
 def allow_shell(app):
@@ -245,7 +245,6 @@ def test_existing_databases_gain_the_instructions_column(tmp_path):
 import json  # noqa: E402
 import os  # noqa: E402
 import shutil  # noqa: E402
-import stat  # noqa: E402
 
 import httpx  # noqa: E402
 

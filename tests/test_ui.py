@@ -8,7 +8,7 @@ from textual.widgets import Input, Markdown, OptionList, Static
 from zerocode.providers import ProviderClient
 from zerocode.ui.app import ZeroCodeApp
 from zerocode.ui.editor import CodeArea, EditorScreen
-from zerocode.ui.popups import Checklist, Form, Menu
+from zerocode.ui.popups import Checklist, Form
 from zerocode.ui.widgets import Composer, Note, ToolBlock, UserMessage
 
 

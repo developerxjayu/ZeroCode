@@ -150,18 +150,46 @@ class Flow(Vertical):
         return max(natural, self.turn_top + view)
 
 
+MAX_LIVE = 300  # items kept on screen; a very long run would otherwise grow without limit
+KEEP_LIVE = 240
+MAX_STEPS = 120  # steps kept inside one folded line
+
+
 class ChatLog(VerticalScroll):
     """Scrolls the conversation; follows new text unless the user scrolls away."""
 
     def __init__(self):
         self.flow = Flow()
+        self.hidden: Note | None = None
+        self.hidden_count = 0
         super().__init__(self.flow, id="log")
 
     async def add(self, widget) -> None:
         await self.flow.mount(widget)
+        await self._prune()
+
+    async def _prune(self) -> None:
+        """Drop the oldest items from the screen (never from the saved chat) in a long run."""
+        children = list(self.flow.children)
+        if len(children) <= MAX_LIVE:
+            return
+        if self.max_scroll_y - self.scroll_y > self.size.height * 2:
+            return  # the reader is looking at something older: do not move it
+        old = [c for c in children[:len(children) - KEEP_LIVE] if c is not self.flow.turn and c is not self.hidden]
+        if not old:
+            return
+        self.hidden_count += len(old)
+        text = f"{self.hidden_count} older items are not shown here. They are still saved in this chat."
+        if self.hidden is None:
+            self.hidden = Note(text)
+            await self.flow.mount(self.hidden, before=0)
+        else:
+            self.hidden.update(sanitize(text))
+        await self.flow.remove_children(old)
 
     def clear(self) -> None:
         self.flow.turn = None
+        self.hidden, self.hidden_count = None, 0
         self.flow.remove_children()
 
     def start_turn(self, widget) -> None:
@@ -276,6 +304,8 @@ class StepGroup(Vertical):
 
     def __init__(self, entries: list | None = None):
         self.entries: list = []
+        self.dropped = 0  # older steps removed from the screen
+        self.dropped_failed = 0
         self.opened = False
         self.header = StepHeader("", markup=False, classes="steps-header")
         for entry in entries or []:
@@ -293,6 +323,11 @@ class StepGroup(Vertical):
         self._adopt(entry)
         entry.collapsed = not self.opened
         await self.body.mount(entry)
+        while len(self.entries) > MAX_STEPS:
+            oldest = self.entries.pop(0)
+            self.dropped += 1
+            self.dropped_failed += bool(oldest.failed)
+            await oldest.remove()
         self.summarise()
 
     async def discard(self, entry) -> None:
@@ -307,6 +342,9 @@ class StepGroup(Vertical):
 
     def summarise(self) -> None:
         text, failed = summary_text(self.entries)
+        failed += self.dropped_failed
+        if self.dropped:
+            text += f" · {self.dropped} older not shown"
         line = Text(f"{'−' if self.opened else '+'} {text}")
         if failed:
             line.append(f" · {failed} failed", style="#ed8796")

@@ -22,7 +22,6 @@ _DELETE = re.compile(r"(?<![\w.-])(rm|rmdir|unlink|shred)(?![\w.-])|(?<!\w)-dele
 _DESTRUCTIVE = [re.compile(p) for p in (
     r"(?<![\w.-])rm\b[^;&|\n]*\s(-[a-zA-Z]*[rRf][a-zA-Z]*|--recursive|--force)(?![\w-])",
     r"\bgit\s+[^;&|\n]*\b(reset\s+--hard|clean\b|branch\s+-D|checkout\s+(--\s|\.)|restore\b|stash\s+(drop|clear))",
-    r"\bgit\s+[^;&|\n]*\bpush\b[^;&|\n]*(\s-f\b|--force|--delete|\s\+\S)",
     r"\bfind\b[^;&|\n]*(-delete|-exec\s+rm)",
     r"(?<![\w.-])(dd|mkfs(\.\w+)?|shred|truncate|reboot|shutdown|kill|pkill|killall|su|sudo|tsu)(?![\w.-])",
     r"\b(chmod|chown)\b[^;&|\n]*\s(-[a-zA-Z]*R|--recursive)",
@@ -34,6 +33,7 @@ _DESTRUCTIVE = [re.compile(p) for p in (
     r"\btermux-(reset|sms-send|telephony-call)\b",
 )]
 _SAFE_PATHS = ("/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr")
+_OPERATORS = set("();<>&|\n")
 
 
 def _tokens(command: str) -> list[str]:
@@ -43,8 +43,30 @@ def _tokens(command: str) -> list[str]:
         lexer.whitespace_split = True
         lexer.commenters = ""  # "a#1" is a filename, not the start of a comment
         return list(lexer)
-    except ValueError:
-        return command.split()
+    except ValueError:  # e.g. an apostrophe in a here-document: split roughly instead of giving up
+        pieces = re.split(r"[ \t\r]+|([();<>&|\n])", command)
+        return [piece.strip("\"'") for piece in pieces if piece]
+
+
+def _destructive_push(command: str, depth: int = 0) -> bool:
+    """True for a git push that overwrites or deletes something on the server."""
+    pushing, git = False, False
+    for token in _tokens(command):
+        if set(token) <= _OPERATORS:
+            pushing, git = False, False
+            continue
+        if depth < 3 and " " in token and "push" in token and _destructive_push(token, depth + 1):
+            return True  # sh -c "git push -f"
+        if pushing:
+            if token in ("--delete", "--mirror", "--prune") or token.startswith(("--force", "+")) \
+                    or re.fullmatch(r"-[A-Za-z]*[fd][A-Za-z]*", token) \
+                    or (token.startswith(":") and len(token) > 1):
+                return True
+        elif git and token == "push":
+            pushing = True
+        elif token == "git" or token.endswith("/git"):
+            git = True
+    return False
 
 
 def _outside_paths(command: str, ctx: ToolContext, depth: int = 0) -> tuple[list[str], bool]:
@@ -67,12 +89,14 @@ def _outside_paths(command: str, ctx: ToolContext, depth: int = 0) -> tuple[list
             private = private or secret
         previous = token
         for part in re.split(r"[=:]", token) if "://" not in token else []:
-            expanded = part.replace("${HOME}", home).replace("$HOME", home).replace("$PWD", str(ctx.root))
+            expanded = part.replace("${HOME}", home).replace("$HOME", home)
+            expanded = expanded.replace("${PWD}", str(ctx.root)).replace("$PWD", str(ctx.root))
             expanded = os.path.expanduser(expanded)
             if ctx.data_dir.name in expanded.split("/"):
                 private = True
             if any(c in expanded for c in "*?["):  # a wildcard may match the private folder
-                pattern = expanded if os.path.isabs(expanded) else os.path.join(ctx.root, expanded)
+                pattern = expanded if os.path.isabs(expanded) else \
+                    os.path.join(glob.escape(str(ctx.root)), expanded)
                 matches = itertools.islice(glob.iglob(pattern, include_hidden=False), 200)
                 private = private or any(within(match, ctx.data_dir) for match in matches)
             looks_like_path = expanded.startswith("/") or ".." in expanded.split("/") or "/." in expanded \
@@ -95,13 +119,16 @@ def _outside_paths(command: str, ctx: ToolContext, depth: int = 0) -> tuple[list
 
 def classify_command(command: str, ctx: ToolContext) -> list[tuple[str, str]]:
     """Permission needs for a command; raises ToolError for forbidden ones."""
-    outside, private = _outside_paths(command, ctx)
-    if private or "ZEROCODE_HOME" in command or ".zerocode/credentials" in command:
+    joined = command.replace("\\\n", "")  # a backslash at the end of a line continues it
+    outside, private = _outside_paths(joined, ctx)
+    if private or "ZEROCODE_HOME" in joined or ".zerocode/credentials" in joined:
         raise ToolError("Commands may not access ZeroCode's private data.")
     needs = [("shell", command)]
-    if _DELETE.search(command):
+    # Look both at what was typed and at it with the quoting removed ("rm '-rf' x").
+    forms = (joined, " ".join(_tokens(joined)))
+    if any(_DELETE.search(form) for form in forms):
         needs.append(("delete", command))
-    if any(pattern.search(command) for pattern in _DESTRUCTIVE):
+    if any(pattern.search(form) for pattern in _DESTRUCTIVE for form in forms) or _destructive_push(joined):
         needs.append(("destructive", command))
     if outside:
         needs.append(("external", ", ".join(dict.fromkeys(outside))[:300]))

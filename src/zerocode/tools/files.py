@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import json
 import os
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -16,6 +18,9 @@ from .base import Tool, ToolContext, ToolError, ToolResult
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build",
              "target", ".gradle", ".pytest_cache"}
 MAX_READ = 2_000_000
+MAX_HITS = 200
+MAX_SEARCHED = 20_000  # files one grep looks at
+GREP_TIMEOUT = 20
 
 
 def _read(path: Path) -> str:
@@ -297,6 +302,10 @@ class PatchTool(Tool):
 
 
 def glob_regex(pattern: str) -> re.Pattern:
+    pattern = re.sub(r"(?:\*\*/){2,}", "**/", pattern)
+    # Many wildcards in one name make matching backtrack for a very long time.
+    if len(pattern) > 500 or pattern.count("*") > 12 or any(p.count("*") > 4 for p in pattern.split("/")):
+        raise ToolError("That file pattern has too many wildcards. Use a simpler one.")
     out, index = [], 0
     while index < len(pattern):
         char = pattern[index]
@@ -389,34 +398,84 @@ class GrepTool(Tool):
         if not base.exists():
             raise ToolError("path does not exist.")
         try:
-            regex = re.compile(args["pattern"], re.I if args.get("ignore_case") else 0)
+            re.compile(args["pattern"])  # a mistake in it is reported here, before the search starts
         except re.error as error:
             raise ToolError(f"Invalid regular expression: {error}") from None
         include = glob_regex(args["include"]) if args.get("include") else None
 
-        def search():
-            hits, deadline = [], time.monotonic() + 20
+        def collect():
+            files, deadline = [], time.monotonic() + 10
             for path in [base] if base.is_file() else walk_files(base, ctx):
-                if time.monotonic() > deadline or len(hits) >= 200:
-                    break
+                if time.monotonic() > deadline or len(files) >= MAX_SEARCHED:
+                    return files, True
                 if include and not (include.match(path.name) or include.match(ctx.relative(path))):
                     continue
-                try:
-                    text = read_text(path, MAX_READ)
-                except ProjectError:
-                    continue
-                for number, line in enumerate(text.splitlines(), 1):
-                    if regex.search(line[:2000]):
-                        hits.append(f"{ctx.relative(path)}:{number}: {line.strip()[:200]}")
-                        if len(hits) >= 200:
-                            break
-            return hits
+                files.append((str(path), ctx.relative(path)))
+            return files, False
 
-        hits = await asyncio.to_thread(search)
+        files, cut = await asyncio.to_thread(collect)
+        hits, skipped, finished = await _search(
+            {"pattern": args["pattern"], "ignore_case": bool(args.get("ignore_case")), "files": files,
+             "limit": MAX_HITS, "max_bytes": MAX_READ})
+        if not finished and not hits:
+            raise ToolError(f"The search did not finish within {GREP_TIMEOUT} seconds. Use a simpler "
+                            "pattern or a narrower path.")
+        reasons = {"large": f"larger than {MAX_READ // 1_000_000} MB", "binary": "binary",
+                   "unreadable": "unreadable"}
+        missed = [f"{count} {reasons[kind]}" for kind, count in skipped.items() if count]
+        if missed and base.is_file():
+            raise ToolError(f"{ctx.relative(base)} was not searched: it is {missed[0].split(' ', 1)[1]}.")
         body = "\n".join(hits) or "No matches."
-        if len(hits) >= 200:
-            body += "\n… stopped at 200 matches; narrow the search"
+        if len(hits) >= MAX_HITS:
+            body += f"\n… stopped at {MAX_HITS} matches; narrow the search"
+        if not finished:
+            body += f"\n… stopped after {GREP_TIMEOUT} seconds; there may be more matches"
+        if cut:
+            body += "\n… too many files; only some were searched, so narrow the path"
+        if missed:
+            body += "\nNot searched (files): " + ", ".join(missed) + "."
         return ToolResult(True, body, f"grep {args['pattern']} ({len(hits)})")
+
+
+async def _search(job: dict) -> tuple[list[str], dict, bool]:
+    """Run grep_worker; returns (hits, skipped counts, finished). Killed if it takes too long."""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", str(Path(__file__).with_name("grep_worker.py")),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        limit=1_000_000)
+    hits: list[str] = []
+    skipped: dict = {}
+    finished = False
+
+    async def talk():
+        nonlocal skipped, finished
+        process.stdin.write(json.dumps(job).encode())
+        await process.stdin.drain()
+        process.stdin.close()
+        while line := await process.stdout.readline():
+            message = json.loads(line)
+            if "hit" in message:
+                hits.append(message["hit"])
+            else:
+                skipped, finished = message["skipped"], True
+
+    try:
+        await asyncio.wait_for(talk(), GREP_TIMEOUT)
+    except asyncio.TimeoutError:
+        pass
+    except (OSError, ValueError) as error:
+        raise ToolError(f"The search failed: {type(error).__name__}") from None
+    else:
+        if not finished:
+            raise ToolError("The search stopped unexpectedly.")
+    finally:  # also when the user stops the agent
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await process.wait()
+    return hits, skipped, finished
 
 
 class ListTool(Tool):

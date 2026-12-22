@@ -3,10 +3,9 @@
 import pytest
 from fake import reply
 from textual.widgets import OptionList
-from test_ui import finished, make_app, popup, select, send, until
+from test_ui import finished, make_app, popup, select, send
 
 from zerocode import plan as plans
-from zerocode.agent import prompts
 from zerocode.tools import tools_for
 from zerocode.ui.widgets import Chip
 
@@ -341,3 +340,58 @@ async def test_end_in_a_popup_does_not_count_towards_quitting(project):
         await pilot.press("end", "end")
         await pilot.pause(0.2)
         assert app.is_running
+
+
+# -- very long runs stay light ---------------------------------------------------------------
+async def test_a_long_chat_log_keeps_only_the_newest_items_on_screen(project):
+    from zerocode.ui.widgets import KEEP_LIVE, MAX_LIVE, ChatLog, Note
+
+    app = make_app(project)
+    async with app.run_test(size=(60, 30)) as pilot:
+        log = app.main.query_one(ChatLog)
+        for number in range(MAX_LIVE + 80):
+            await log.add(Note(f"item {number}"))
+        await pilot.pause()
+        shown = [str(n.render()) for n in log.flow.children]
+        assert len(shown) <= MAX_LIVE and shown[0].endswith("are not shown here. They are still saved in this chat.")
+        assert shown[-1] == f"item {MAX_LIVE + 79}" and len(shown) >= KEEP_LIVE
+        assert shown[0].startswith(f"{log.hidden_count} older items")
+        assert sum(s.startswith("item") for s in shown) + log.hidden_count == MAX_LIVE + 80
+
+
+async def test_a_reader_scrolled_far_up_is_not_moved_by_pruning(project):
+    from zerocode.ui.widgets import MAX_LIVE, ChatLog, Note
+
+    app = make_app(project)
+    async with app.run_test(size=(60, 30)) as pilot:
+        app._show_chat()
+        await pilot.pause()
+        log = app.main.query_one(ChatLog)
+        for number in range(MAX_LIVE + 5):
+            await log.flow.mount(Note(f"item {number}"))
+        await pilot.pause()
+        log.scroll_to(y=0, animate=False)
+        await pilot.pause()
+        assert log.max_scroll_y > log.size.height * 2 and log.scroll_y == 0
+        await log.add(Note("one more"))
+        assert log.hidden is None and len(log.flow.children) == MAX_LIVE + 6
+
+
+async def test_a_step_group_forgets_old_steps_but_still_counts_them():
+    from zerocode.ui.widgets import MAX_STEPS, StepGroup, ToolBlock
+    from textual.app import App
+
+    class Host(App):
+        def compose(self):
+            yield StepGroup()
+
+    async with Host().run_test() as pilot:
+        group = pilot.app.query_one(StepGroup)
+        for number in range(MAX_STEPS + 30):
+            block = ToolBlock(f"read {number}", "read")
+            await group.add(block)
+            block.finish(number != 0, f"read {number}", "x", "")
+        assert len(group.entries) == MAX_STEPS and group.dropped == 30 and group.dropped_failed == 1
+        line = str(group.header.render())
+        assert "30 older not shown" in line and "1 failed" in line
+        assert len(group.body.children) == MAX_STEPS

@@ -4,7 +4,7 @@ import asyncio
 import sqlite3
 
 import pytest
-from fake import error, reply
+from fake import reply
 from test_ui import make_app, popup
 
 from zerocode.agent import prompts

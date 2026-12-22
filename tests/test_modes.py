@@ -9,8 +9,8 @@ import stat
 
 import pytest
 from fake import error, reply
-from textual.widgets import Input, Static
-from test_ui import finished, make_app, notes, popup, select, send, title, until
+from textual.widgets import Input
+from test_ui import finished, make_app, notes, popup, select, send, until
 
 from zerocode import attachments, config, reset
 from zerocode.agent import prompts

@@ -25,6 +25,7 @@ from . import context, prompts
 from .permissions import Approver, PermissionRequest, Permissions
 
 MAX_CONTINUATIONS = 3
+MAX_GOAL_CONTINUATIONS = 20  # in a row, without doing anything: Goal mode must not loop on its own
 MAX_PLAN_NUDGES = 2
 LOOP_THRESHOLD = 3
 SUBAGENT_STEPS = 25
@@ -171,6 +172,8 @@ class Agent:
 
         status = "error"
         try:
+            text = self.registry.secrets.redact_saved(text)
+            display = self.registry.secrets.redact_saved(display) if display else display
             if session.title == "New chat":
                 session.title = " ".join(text.split())[:60] or "New chat"
             session.meta["steps"] = 0
@@ -254,6 +257,7 @@ class Agent:
     async def _loop(self, run: _Run) -> str:
         tools = tools_for(run.mode)
         continuations = 0
+        empty = 0  # cut-off replies in a row that had no text at all
         nudges = 0
         while True:
             limit = run.max_steps
@@ -277,19 +281,27 @@ class Agent:
             self._event("assistant_message", content=completion.content, reasoning=completion.reasoning)
 
             if calls:
+                empty = 0
+                if run.unattended:
+                    continuations = 0
                 await self._run_tools(run, tools, calls, refuse=last)
                 if last:
                     return "max_steps"
                 continue
             if completion.finish_reason == "length":
-                if run.unattended or (run.ai.auto_continue and continuations < MAX_CONTINUATIONS):
+                empty = 0 if completion.content.strip() else empty + 1
+                allowed = MAX_GOAL_CONTINUATIONS if run.unattended else MAX_CONTINUATIONS
+                if (run.unattended or run.ai.auto_continue) and continuations < allowed \
+                        and empty < MAX_CONTINUATIONS:
                     continuations += 1
                     self._notice(run, "Reply reached the output limit; continuing.", once=False)
                     self.store.add_message(run.session.id, "user", {
                         "role": "user", "hidden": True,
                         "content": "Your reply was cut off. Continue exactly where you stopped."})
                     continue
-                self._notice(run, "The reply was cut off by the output limit.")
+                self._notice(run, "The model used its whole output limit without writing an answer. Raise "
+                                  "the maximum output tokens or lower the thinking level." if empty else
+                                  "The reply was cut off by the output limit.")
             elif completion.finish_reason == "content_filter":
                 self._notice(run, "The provider's content filter stopped this reply.")
             open_plan = plan_module.open_items(self.plan_of(run.session))

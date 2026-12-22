@@ -305,7 +305,7 @@ def _split(url: str):
         raise ToolError("That address is too long.")
     try:
         parts = urlsplit(url)
-        parts.port  # raises on a bad port
+        _ = parts.port  # raises on a bad port
     except ValueError:
         raise ToolError("That is not a valid web address.") from None
     if parts.scheme not in ("http", "https") or not parts.hostname:
