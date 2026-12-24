@@ -9,14 +9,14 @@ from pathlib import Path
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 from textual.widgets import Markdown, Static, TextArea
 
 from .. import attachments, reset
 from ..agent import Agent, Event, PermissionRequest
 from .. import plan as plan_module
-from ..agent.prompts import CONTINUE
+from ..agent.prompts import CONTINUE, CUT_OFF
 from ..paths import data_dir
 from ..tools import github as github_tool
 from ..providers import ModelUnavailable, ProviderClient, ProviderError, Registry
@@ -26,9 +26,11 @@ from ..secrets import Secrets
 from ..storage import Project, Session, StorageError, Store
 from . import menus
 from .editor import EditorScreen
+from .popups import NARROW
 from .text import count, sanitize, shorten
-from .widgets import (ChatLog, Chip, Composer, Note, StepGroup, TabBar, Thought, ToolBlock, UserMessage,
-                      changes_text, logo)
+from .widgets import (AnswerItem, AnswerText, ChatLog, Chip, Composer, CopyChip, Note, Remark, StepGroup, Steps,
+                      TabBar, ThoughtStep, ToolStep, TurnFooter, UserMessage, WorkBlock, files_text, logo, put,
+                      short_model, split_turn, status_text)
 
 log = logging.getLogger("zerocode")
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -36,48 +38,81 @@ MAX_RENDERED = 200
 MAX_ATTACHED = 4
 MAX_TABS = 8
 END_WINDOW = 1.5  # seconds in which a second End press quits
+FLUSH = 0.12  # streamed text is drawn in batches this far apart: every draw lays the screen out again
 TAB_NAME = 16
 # How a run can end with work left to do.
 RESUMABLE = ("cancelled", "error", "max_steps", "running")
 
 
+class Parts:
+    """The screen's fixed widgets, held by name: finding one by searching walks every item of the chat."""
+
+    def __init__(self):
+        self.tabbar = TabBar(id="tabbar")
+        self.chat = ChatLog()
+        self.setup = Chip("Add an API key to start  ›", id="setup", markup=False)
+        self.box = Vertical(id="composer-box")
+        self.attached = Chip("", id="attached", markup=False)
+        self.plan = Chip("", id="plan", markup=False)
+        self.queued = Chip("", id="queued", markup=False)
+        self.attach = Chip("+", id="attach", markup=False)
+        self.composer = Composer(id="composer")
+        self.action = Chip("", id="action", markup=False)
+        self.mode = Chip("", id="chip-mode", markup=False)
+        self.model = Chip("", id="chip-model", markup=False)
+        self.provider = Chip("", id="chip-provider", markup=False)
+        self.thinking_sep = Static(" · ", classes="sep")
+        self.thinking = Chip("", id="chip-thinking", markup=False)
+        self.status = Chip("", id="status", markup=False)
+        self.latest = Chip("↓ Latest", id="latest", markup=False)
+        self.usage = Static("", id="usage", markup=False)
+        self.menu = Chip("", id="menu-hint", markup=False)
+
+
 class MainScreen(Screen):
+    def __init__(self):
+        super().__init__()
+        self.parts = Parts()
+
     def compose(self) -> ComposeResult:
-        yield TabBar(id="tabbar")
+        parts = self.parts
+        yield parts.tabbar
         yield Static(id="top-space")
         yield Static(logo(), id="logo")
-        yield ChatLog()
+        yield parts.setup
+        yield parts.chat
         with Vertical(id="home-wrap"):
-            with Vertical(id="composer-box"):
-                yield Chip("", id="attached", markup=False)
-                yield Chip("", id="plan", markup=False)
-                yield Chip("", id="queued", markup=False)
+            with parts.box:
+                yield parts.attached
+                yield parts.plan
+                yield parts.queued
                 with Horizontal(id="input-row"):
-                    yield Chip("+", id="attach", markup=False)
-                    yield Composer(id="composer")
-                    yield Chip("", id="action", markup=False)
+                    yield parts.attach
+                    yield parts.composer
+                    yield parts.action
                 with Horizontal(id="chips"):
-                    yield Chip("", id="chip-mode", markup=False)
+                    yield parts.mode
                     yield Static(" · ", classes="sep")
-                    yield Chip("", id="chip-model", markup=False)
+                    yield parts.model
                     yield Static(" ", classes="sep wide-only")
-                    yield Chip("", id="chip-provider", markup=False)
-                    yield Static(" · ", classes="sep")
-                    yield Chip("", id="chip-thinking", markup=False)
+                    yield parts.provider
+                    yield parts.thinking_sep
+                    yield parts.thinking
         yield Static(id="bottom-space")
         with Horizontal(id="statusbar"):
-            yield Chip("", id="status", markup=False)
-            yield Static("", id="usage", markup=False)
-            yield Chip("", id="menu-hint", markup=False)
+            yield parts.status
+            yield parts.latest
+            yield parts.usage
+            yield parts.menu
 
     def on_mount(self) -> None:
         self.add_class("home")
-        self.query_one(Composer).focus()
+        self.parts.composer.focus()
         self.app.call_after_refresh(self.app.refresh_composer)
 
     def on_resize(self, event) -> None:
         self.set_class(event.size.height < 18, "short")
-        self.set_class(event.size.width < 56, "narrow")
+        self.set_class(event.size.width < NARROW, "narrow")
         self.app.call_after_refresh(self.app.refresh_composer)
 
 
@@ -127,13 +162,17 @@ class ZeroCodeApp(App):
         self._activity = ""
         self._frame = 0
         self._outcome = ""
-        self._stream = None
-        self._markdown: Markdown | None = None
-        self._thought: Thought | None = None
-        self._thought_text = ""
+        self._stream = None  # writes into the answer that is arriving
+        self._answer: AnswerItem | None = None
+        self._thought: ThoughtStep | None = None
         self._group: StepGroup | None = None
-        self._tools: dict[str, ToolBlock] = {}
+        self._turn: list = []  # what this run has shown, folded away when it ends
+        self._tools: dict[str, ToolStep] = {}
+        self._hiccups: list[Note] = []  # warnings to take away once the model replies
         self._retry_note: Note | None = None
+        self._buffer: list[str] = []  # streamed text not drawn yet
+        self._flush_due = False
+        self._join_next = False  # the next text carries on an answer that was cut off
         self.pending: list[dict] = []  # attachments for the next message
         self.resumable = False
         self.github_info: dict | None = None  # the connected GitHub profile, once loaded
@@ -250,23 +289,22 @@ class ZeroCodeApp(App):
     def refresh_composer(self) -> None:
         if not self.screen_stack or not isinstance(self.screen_stack[0], MainScreen):
             return
-        main = self.main
-        if not main.query("#chip-mode"):
+        parts = self.main.parts
+        if not parts.mode.is_attached:
             return
         self.settings = self.store.load_settings()
-        chip = main.query_one("#chip-mode", Chip)
-        chip.update(self.mode.title())
-        chip.set_class(self.mode == "ask", "ask")
-        chip.set_class(self.mode == "goal", "goal")
-        main.query_one("#composer-box").set_class(self.mode == "goal", "goal")
+        put(parts.mode, self.mode.title())
+        for widget in (parts.mode, parts.box):
+            widget.set_class(self.mode == "ask", "ask")
+            widget.set_class(self.mode == "goal", "goal")
         pair = self.selected_model()
         provider = self.registry.get(pair[0]) if pair else None
-        model_text = pair[1] if pair else "Select model"
+        model_text = short_model(pair[1]) if pair else "Select model"
         state, level = self.thinking()
         model = provider.model(pair[1]) if provider else None
         capability = thinking_capability(provider, model) if model else None
         if capability and not capability.supported:
-            thought, state = "think:n/a", "auto"
+            thought, state = "", "auto"  # nothing to choose: take no room
         else:
             effort = pick_level(level, capability.levels) if capability else level
             if capability and not capability.levels:
@@ -276,24 +314,46 @@ class ZeroCodeApp(App):
         name = provider.name if provider else ""
         show_provider = width >= 64
         room = width - 26 - (len(name) if show_provider else 0)
-        main.query_one("#chip-model", Chip).update(shorten(model_text, max(room, 10)))
-        main.query_one("#chip-provider", Chip).update(name if show_provider else "")
-        chip = main.query_one("#chip-thinking", Chip)
-        chip.update(thought)
-        chip.set_class(state == "on", "on")
+        put(parts.model, shorten(model_text, max(room, 10)))
+        put(parts.provider, name if show_provider else "")
+        put(parts.thinking, thought)
+        parts.thinking.display = parts.thinking_sep.display = bool(thought)
+        parts.thinking.set_class(state == "on", "on")
         key = "ctrl+home" if self.settings.menu_key == "ctrl+home" else "ctrl+p"
-        main.query_one("#menu-hint", Chip).update(f"{key} menu")
-        main.query_one("#attach", Chip).display = bool(model and sees_images(model))
+        put(parts.menu, "☰ Menu" if width < NARROW else f"{key} menu")
+        parts.setup.set_class(pair is None and not any(p.configured for p in self.registry.providers()), "needed")
+        parts.attach.display = bool(model and sees_images(model))
         self.refresh_action()
         self.refresh_tabs()
-        shown = main.query_one("#attached", Chip)
-        shown.display = bool(self.pending)
-        shown.update(sanitize(" ".join(
+        parts.attached.display = bool(self.pending)
+        put(parts.attached, sanitize(" ".join(
             f"📎 {f['name']} ({attachments.describe_size(f['size'])})" for f in self.pending)))
         if model and model.inputs is None and provider.kind != "custom" and pair not in self._looked_up:
             self._looked_up.add(pair)  # chosen before images were detected: ask once
             self.run_worker(self._learn_inputs(*pair), group="lookup", exit_on_error=False)
         self._refresh_status()
+        self.refresh_latest()
+
+    def refresh_latest(self) -> None:
+        """Offer "↓ Latest" while the reader is above the newest text."""
+        main = self.main
+        behind = main.has_class("chat") and main.parts.chat.behind
+        if main.parts.latest.is_attached and main.parts.latest.display != behind:
+            main.parts.latest.display = behind
+
+    def on_chat_log_moved(self, message: ChatLog.Moved) -> None:
+        self.refresh_latest()
+
+    def on_copy_chip_copy(self, message: CopyChip.Copy) -> None:
+        self.run_worker(self.copy_text(message.text), group="copy", exit_on_error=False)
+
+    async def copy_text(self, text: str) -> None:
+        self.copy_to_clipboard(text)  # the terminal's clipboard, where it supports one
+        if await github_tool.copy_to_clipboard(text):
+            self.notify("Copied.", timeout=2, markup=False)
+        else:
+            self.notify("Copy sent to the terminal. If nothing was copied, install Termux:API.",
+                        timeout=5, markup=False)
 
     async def _learn_inputs(self, provider_id: str, model_id: str) -> None:
         try:
@@ -331,8 +391,8 @@ class ZeroCodeApp(App):
     def refresh_tabs(self) -> None:
         if not self.screen_stack or not isinstance(self.screen_stack[0], MainScreen):
             return
-        bar = self.main.query("#tabbar")
-        if not bar:
+        bar = self.main.parts.tabbar
+        if not bar.is_attached:
             return
         try:
             sessions = self.tab_sessions()
@@ -342,7 +402,7 @@ class ZeroCodeApp(App):
                  bool(self.session and s.id == self.session.id)) for s in sessions]
         if self.session is None:
             tabs.append(("", "New chat", True))
-        self._tab_ids = bar.first().show(tabs)
+        self._tab_ids = bar.show(tabs)
 
     def open_tab(self, widget_id: str) -> None:
         session_id = getattr(self, "_tab_ids", {}).get(widget_id)
@@ -360,7 +420,7 @@ class ZeroCodeApp(App):
 
     def new_tab(self) -> None:
         if self.session is None and not self.running:  # already on an empty chat
-            self.main.query_one(Composer).focus()
+            self.main.parts.composer.focus()
             return
         self.new_chat(self.project)
 
@@ -370,7 +430,7 @@ class ZeroCodeApp(App):
 
     def composer_text(self) -> str:
         try:
-            return self.main.query_one(Composer).text.strip()
+            return self.main.parts.composer.text.strip()
         except Exception:
             return ""
 
@@ -384,39 +444,36 @@ class ZeroCodeApp(App):
         return "continue" if self.can_continue() else "idle"
 
     def refresh_action(self) -> None:
-        main = self.main
-        if not main.query("#action"):
+        parts = self.main.parts
+        if not parts.action.is_attached:
             return
         kind = self.action_kind()
-        button = main.query_one("#action", Chip)
-        button.update(self.ACTION_LABELS[kind])
+        put(parts.action, self.ACTION_LABELS[kind])
         for name in self.ACTION_LABELS:
-            button.set_class(kind == name, name)
-        main.query_one(Composer).placeholder = "Follow up..." if self.running else "Ask anything..."
+            parts.action.set_class(kind == name, name)
+        parts.composer.placeholder = "Follow up..." if self.running else "Ask anything..."
         self.refresh_plan()
-        queued = main.query_one("#queued", Chip)
-        queued.display = bool(self.queued)
+        parts.queued.display = bool(self.queued)
         if self.queued:
             first = shorten(self.queued[-1][0].replace("\n", " "), 50)
             more = f" (+{len(self.queued) - 1})" if len(self.queued) > 1 else ""
-            queued.update(sanitize(f"↳ Queued: {first}{more} · tap to take back"))
+            put(parts.queued, sanitize(f"↳ Queued: {first}{more} · tap to take back"))
 
     def plan_items(self) -> list[dict]:
         return Agent.plan_of(self.session) if self.session else []
 
     def refresh_plan(self) -> None:
         """The one-line checklist strip above the text box."""
-        main = self.main
-        if not main.query("#plan"):
+        strip = self.main.parts.plan
+        if not strip.is_attached:
             return
-        strip = main.query_one("#plan", Chip)
         items = self.plan_items()
         strip.display = bool(items)
         if items:
             done, total = plan_module.counts(items)
             current = plan_module.current(items)
-            strip.update(sanitize(f"☑ Plan {done}/{total}" + (f" · {shorten(current, 60)}" if current else
-                                                               " · finished") + "  ›"))
+            put(strip, sanitize(f"☑ Plan {done}/{total}" + (f" · {shorten(current, 60)}" if current else
+                                                            " · finished") + "  ›"))
             strip.set_class(not current, "finished")
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
@@ -424,7 +481,7 @@ class ZeroCodeApp(App):
             self.refresh_action()
 
     def submit_input(self) -> None:
-        composer = self.main.query_one(Composer)
+        composer = self.main.parts.composer
         self.on_composer_submitted(Composer.Submitted(composer.text.strip()))
         composer.focus()
 
@@ -434,7 +491,7 @@ class ZeroCodeApp(App):
             return
         files, self.pending = self.pending, []
         self.queued.append((text, files))
-        self.main.query_one(Composer).clear()
+        self.main.parts.composer.clear()
         self.refresh_composer()
 
     def _unqueue(self) -> None:
@@ -445,7 +502,7 @@ class ZeroCodeApp(App):
         for _, files in self.queued:
             self.pending = (files + self.pending)[:MAX_ATTACHED]
         self.queued = []
-        composer = self.main.query_one(Composer)
+        composer = self.main.parts.composer
         composer.text = "\n\n".join(filter(None, texts + [composer.text.strip()]))
         composer.move_cursor(composer.document.end)
         self.refresh_composer()
@@ -466,31 +523,32 @@ class ZeroCodeApp(App):
         self._start(session, text, files)
 
     def _refresh_status(self) -> None:
-        main = self.main
-        if not main.query("#status"):
+        parts = self.main.parts
+        if not parts.status.is_attached:
             return
+        narrow = self.size.width < NARROW
         steps, limit = self._steps
         progress = f"Steps: {steps} / {limit or 'Unlimited'}"
         if self.running:
             mark = SPINNER[self._frame % len(SPINNER)]
             armed = time.monotonic() < self._stop_armed
-            stop = "esc again to stop" if armed else "esc esc stops"
-            status = f"{mark} {self._activity or 'Working'} · {progress} · {stop}"
+            stop = "esc again to stop" if armed else "" if narrow else "esc esc stops"
+            status = " · ".join(filter(None, [f"{mark} {self._activity or 'Working'}", progress, stop]))
         elif self.session:
             status = " · ".join(filter(None, [self._outcome, progress if steps else "",
                                               self.project.name if self.project else ""])) or "Ready"
         else:
             where = str(self.workdir).replace(str(Path.home()), "~", 1)
             status = f"{self.project.name} · {where}" if self.project else where
-        main.query_one("#status", Chip).update(sanitize(status))
+        put(parts.status, sanitize(status), layout=False)  # a fixed-size line: the spinner only repaints it
         usage = ""
         meta = self.session.meta if self.session else {}
         if meta.get("tokens_in"):
             total = meta.get("tokens_in", 0) + meta.get("tokens_out", 0)
             percent = 100 * meta.get("context_tokens", 0) // max(meta.get("context_budget", 1), 1)
             mark = "~" if meta.get("estimated") else ""
-            usage = f"{mark}{count(total)} tok · ctx {percent}%"
-        main.query_one("#usage", Static).update(usage)
+            usage = f"ctx {percent}%" if narrow else f"{mark}{count(total)} tok · ctx {percent}%"
+        put(parts.usage, usage)
 
     def _tick(self) -> None:
         if self.running:
@@ -530,13 +588,10 @@ class ZeroCodeApp(App):
         self.flow(menus.thinking_menu(self))
 
     def action_steps(self) -> None:
-        """Open or close the most recent run of agent steps."""
-        groups = list(self.main.query(StepGroup))
-        if groups:
-            group = groups[-1]
-            if not group.opened:
-                self.main.query_one("#log", VerticalScroll).release_anchor()
-            group.set_open(not group.opened)
+        """Open or close the most recent block of agent steps."""
+        blocks = [w for w in self.main.parts.chat.flow.children if isinstance(w, (StepGroup, WorkBlock))]
+        if blocks:
+            blocks[-1].toggle()
 
     def action_escape_key(self) -> None:
         self.on_composer_stop()
@@ -562,7 +617,7 @@ class ZeroCodeApp(App):
             self._start(self.session, CONTINUE, [], "▶ Continue")
 
     def action_attach(self) -> None:
-        if self.main.query_one("#attach", Chip).display or self.pending:
+        if self.main.parts.attach.display or self.pending:
             self.flow(menus.attach_menu(self))
         else:
             self.notify("The selected model is not known to accept images.", markup=False)
@@ -600,6 +655,10 @@ class ZeroCodeApp(App):
                 self.stop_agent()
         elif message.chip_id == "queued":
             self._unqueue()
+        elif message.chip_id == "latest":
+            self.main.parts.chat.follow()
+        elif message.chip_id == "setup":
+            self.flow(menus.providers_menu(self))
         elif message.chip_id == "plan":
             self.flow(menus.plan_menu(self))
         elif message.chip_id == "new-tab":
@@ -641,14 +700,14 @@ class ZeroCodeApp(App):
 
     def _stash_draft(self) -> None:
         """Keep the unsent text of the session being left."""
-        text = self.main.query_one(Composer).text
+        text = self.main.parts.composer.text
         if text.strip():
             self._drafts[self._draft_key()] = text
         else:
             self._drafts.pop(self._draft_key(), None)
 
     def _restore_draft(self) -> None:
-        composer = self.main.query_one(Composer)
+        composer = self.main.parts.composer
         # Taken out of the store: it lives in the text box now, and is kept again only if you leave unsent.
         composer.text = self._drafts.pop(self._draft_key(), "")
         composer.move_cursor(composer.document.end)
@@ -666,7 +725,7 @@ class ZeroCodeApp(App):
         self.main.add_class("home")
         self._restore_draft()
         self.refresh_composer()
-        self.main.query_one(Composer).focus()
+        self.main.parts.composer.focus()
         return True
 
     def open_session(self, session: Session) -> bool:
@@ -691,7 +750,7 @@ class ZeroCodeApp(App):
         self._show_chat()
         self._render_history(session)
         if left_goal:
-            self.main.query_one(ChatLog).flow.mount(Note(
+            self.main.parts.chat.flow.mount(Note(
                 "This chat was in Goal mode and reopened in Build. Choose Goal again to continue "
                 "without approvals.", "warn"))
         self._restore_draft()
@@ -724,52 +783,91 @@ class ZeroCodeApp(App):
         self.refresh_composer()
 
     def _reset_view(self) -> None:
-        self.main.query_one(ChatLog).clear()
-        self._stream = self._markdown = self._thought = self._group = self._retry_note = None
-        self._tools = {}
+        self.main.parts.chat.clear()
+        self._stream = self._answer = self._thought = self._group = self._retry_note = None
+        self._turn, self._hiccups, self._buffer, self._tools = [], [], [], {}
+        self._join_next = False
         self._steps = (0, self.settings.ai.max_steps)
         self._outcome = ""
 
     def _show_chat(self) -> None:
         self.main.remove_class("home")
         self.main.add_class("chat")
-        self.main.query_one(ChatLog).anchor()
+        self.main.parts.chat.anchor()
 
     def _render_history(self, session: Session) -> None:
+        """Draw a saved chat the way it looked when each request had finished."""
         messages = self.store.messages(session.id)
-        widgets, steps = [], []
+        widgets: list = []
+        items: list = []
+        steps: Steps | None = None
+        record = notice = None
+        model, joined, started, ended = "", False, 0.0, 0.0
 
-        def show(*items) -> None:
-            if steps:
-                widgets.append(StepGroup(list(steps)))
-                steps.clear()
-            widgets.extend(items)
+        def add_step(entry) -> None:
+            nonlocal steps
+            if steps is None:
+                steps = Steps()
+                items.append(steps)
+            steps.append(entry)
+
+        def close() -> None:
+            """One request is complete: fold its work away above its answer."""
+            nonlocal items, steps, record, notice, model, joined
+            inner, answers, kept = split_turn(items)
+            changes = files_text(notice.get("changes", [])) if notice else ""
+            if inner or changes:
+                seconds = record["seconds"] if record else max(ended - started, 0)
+                widgets.append(WorkBlock(inner, seconds, changes))
+            if answers:
+                widgets.extend(AnswerText(answer.text) for answer in answers)
+                widgets.append(TurnFooter(record["model"] if record else model, record or {},
+                                          "\n\n".join(answer.text for answer in answers)))
+            line = status_text(notice.get("status", ""), notice.get("steps", 0)) if notice else ""
+            if line:
+                widgets.append(Note(line))
+            widgets.extend(Note(item.text, item.kind) for item in kept)
+            items, steps, record, notice, model, joined = [], None, None, None, "", False
 
         if len(messages) > MAX_RENDERED:
             widgets.append(Note(f"{len(messages) - MAX_RENDERED} earlier messages are not shown."))
         for message in messages[-MAX_RENDERED:]:
             data = message.data
-            if message.kind == "user" and not data.get("hidden"):
-                show(UserMessage(data.get("display") or data["content"],
-                                 [f["name"] for f in data.get("attachments") or []]))
+            if not started:
+                started = message.created
+            if message.kind == "user":
+                if not data.get("hidden"):
+                    close()
+                    started = ended = message.created
+                    widgets.append(UserMessage(data.get("display") or data["content"],
+                                               [f["name"] for f in data.get("attachments") or []]))
+                elif data.get("content") == CUT_OFF:
+                    joined = True
             elif message.kind == "assistant":
+                ended = message.created
+                model = (data.get("source") or {}).get("model", model)
                 if data.get("reasoning") and self.settings.show_reasoning:
-                    steps.append(Thought(sanitize(data["reasoning"])))
+                    add_step(ThoughtStep(sanitize(data["reasoning"])))
                 if data.get("content"):
-                    show(Markdown(sanitize(data["content"]), classes="assistant", open_links=False))
+                    items.append(AnswerItem(sanitize(data["content"]), joined=joined))
+                    steps, joined = None, False
             elif message.kind == "tool":
+                ended = message.created
                 title = data.get("title") or data.get("name", "tool")
-                block = ToolBlock(title, data.get("name", ""))
-                block.finish(data.get("ok", False), title, data.get("content", ""), data.get("diff", ""))
-                steps.append(block)
+                step = ToolStep(title, data.get("name", ""))
+                step.finish(data.get("ok", False), title, data.get("content", ""), data.get("diff", ""))
+                add_step(step)
             elif message.kind == "summary":
-                show(Note("— earlier context was compacted here —"))
+                items.append(Remark("— earlier context was compacted here —"))
+                steps = None
             elif message.kind == "notice":
-                text = changes_text(data.get("changes", []), data.get("status", ""), data.get("steps", 0))
-                if text:
-                    show(Note(text))
-        show()
-        self.main.query_one(ChatLog).flow.mount_all(widgets)
+                notice = data
+            elif message.kind == "turn":
+                record = data
+        if record and record.get("plan_open"):
+            self.resumable = True  # it finished with checklist items left: Continue carries on
+        close()
+        self.main.parts.chat.flow.mount_all(widgets)
 
     # -- running the agent ------------------------------------------------------
     def on_composer_submitted(self, message: Composer.Submitted) -> None:
@@ -793,7 +891,7 @@ class ZeroCodeApp(App):
             self.warn(str(error))
             return
         files, self.pending = self.pending, []
-        self.main.query_one(Composer).clear()
+        self.main.parts.composer.clear()
         self._start(session, message.text or "See the attached file.", files)
 
     def _model_ready(self, session: Session) -> bool:
@@ -807,6 +905,12 @@ class ZeroCodeApp(App):
 
     def _start(self, session: Session, text: str, files: list, display: str | None = None) -> None:
         self._show_chat()
+        flow = self.main.parts.chat.flow  # old warnings and errors have had their say
+        stale = [w for w in flow.children if isinstance(w, Note) and w.kind in ("warn", "error")]
+        if stale:
+            flow.remove_children(stale)
+        self._turn, self._hiccups, self._retry_note = [], [], None
+        self._group, self._join_next = None, False
         self.running = True
         self._outcome, self._activity = "", "Thinking"
         self._stop_armed = 0
@@ -827,7 +931,7 @@ class ZeroCodeApp(App):
         self.agent.grants.clear()
         self._looked_up.clear()
         self._drafts.clear()
-        self.main.query_one(Composer).clear()
+        self.main.parts.composer.clear()
         self.settings = self.store.load_settings()
         self.new_chat(None)
         self.notify("ZeroCode has been reset.", markup=False)
@@ -891,7 +995,7 @@ class ZeroCodeApp(App):
         finally:
             self._activity = "Working"
             self.refresh_tabs()
-        await self._mount(Note(f"Q: {question}\nA: {answer}"))
+        await self._add_item(Remark(f"Q: {question}\nA: {answer}"))
         return answer
 
     def _on_event(self, event: Event) -> None:
@@ -907,122 +1011,199 @@ class ZeroCodeApp(App):
             except Exception:
                 log.exception("could not draw %s", event.type)
 
-    async def _mount(self, widget) -> None:
-        """Add something to the conversation; later steps start a new summary line."""
+    async def _add_item(self, item, widget=None) -> None:
+        """Show something new in the conversation; later steps start a new summary line."""
         self._group = None
-        await self.main.query_one(ChatLog).add(widget)
+        item.widget = widget or Note(item.text, item.kind)
+        self._turn.append(item)
+        await self.main.parts.chat.add(item.widget)
 
     async def _add_step(self, entry) -> None:
         if self._group is None:
-            group = StepGroup()
-            await self._mount(group)
+            steps = Steps()
+            group = StepGroup(steps)
+            await self._add_item(steps, group)
             self._group = group
         await self._group.add(entry)
 
+    async def _add_hiccup(self, text: str) -> Note:
+        note = Note(text, "warn")
+        self._hiccups.append(note)
+        await self.main.parts.chat.add(note)
+        return note
+
+    async def _recovered(self) -> None:
+        """The model is replying again: take the retry and rate-limit warnings away."""
+        if not self._hiccups:
+            return
+        notes, self._hiccups, self._retry_note = self._hiccups, [], None
+        attached = [note for note in notes if note.is_attached]
+        if attached:
+            await self.main.parts.chat.flow.remove_children(attached)
+
+    def _later(self) -> None:
+        if not self._flush_due:
+            self._flush_due = True
+            self.set_timer(FLUSH, self._flush)
+
+    async def _flush(self) -> None:
+        """Draw the streamed text that has arrived since the last time."""
+        self._flush_due = False
+        thought = self._thought
+        if thought is not None and thought.widget is not None:  # only while its line is open
+            thought.widget.body.update(thought.text)
+        if self._buffer and self._stream is not None:
+            text = "".join(self._buffer)
+            self._buffer.clear()
+            await self._stream.write(text)
+
     async def _end_message(self) -> None:
-        if self._stream is not None:
-            await self._stream.stop()
-        self._stream = self._markdown = None
-        self._thought, self._thought_text = None, ""
+        await self._flush()
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            await stream.stop()
+        self._answer = self._thought = None
+
+    async def _fold(self, data: dict) -> None:
+        """The run is over: tuck the work into one block above the answer."""
+        record = data.get("turn")
+        if not record:
+            return
+        chat = self.main.parts.chat
+        inner, answers, kept = split_turn(self._turn)
+        changes = files_text(data["changes"])
+        self._turn, self._group = [], None
+        with self.batch_update():
+            block = None
+            if inner or changes:
+                # Someone reading the steps keeps them in view.
+                reading = chat.behind or any(
+                    isinstance(item, Steps) and item.widget is not None and item.widget.opened for item in inner)
+                block = WorkBlock(inner, record["seconds"], changes, opened=reading)
+            old = [item.widget for item in inner + kept if item.widget is not None and item.widget.is_attached]
+            shown = [answer.widget for answer in answers if answer.widget is not None and answer.widget.is_attached]
+            if block is not None:
+                await chat.flow.mount(block, before=shown[0] if shown else None)
+            if old:
+                await chat.flow.remove_children(old)
+            tail: list = []
+            if answers:
+                tail.append(TurnFooter(record["model"], record, "\n\n".join(a.text for a in answers)))
+            line = status_text(data["status"], data["steps"])
+            if line:
+                tail.append(Note(line))
+            tail.extend(Note(item.text, item.kind) for item in kept)
+            if tail:
+                await chat.flow.mount_all(tail)
 
     async def _draw(self, event: Event) -> None:
         data, kind = event.data, event.type
         if kind == "user_message":
             sent = UserMessage(data["text"], data.get("files"))
-            await self._mount(sent)
+            self._turn, self._group = [], None
+            await self.main.parts.chat.add(sent)
             if not data.get("continued"):  # Continue keeps the earlier work in view
-                self.main.query_one(ChatLog).start_turn(sent)
+                self.main.parts.chat.start_turn(sent)
         elif kind == "step":
             await self._end_message()
             self._steps = (data["step"], data["limit"])
             self._activity = "Thinking"
         elif kind == "text_delta":
-            if self._markdown is None:
-                self._markdown = Markdown("", classes="assistant", open_links=False)
-                await self._mount(self._markdown)
-                self._stream = Markdown.get_stream(self._markdown)
+            await self._recovered()
+            text = sanitize(data["text"])
+            if self._answer is None:
+                self._answer = AnswerItem(text, joined=self._join_next)
+                self._join_next = False
+                widget = AnswerText()
+                await self._add_item(self._answer, widget)
+                self._stream = Markdown.get_stream(widget)
+                await self._stream.write(text)
+            else:
+                self._answer.text += text
+                self._buffer.append(text)
+                self._later()
             self._activity = "Responding"
-            await self._stream.write(sanitize(data["text"]))
         elif kind == "reasoning_delta":
+            await self._recovered()
             if not self.settings.show_reasoning:
                 return
             if self._thought is None:
-                self._thought = Thought()
+                self._thought = ThoughtStep()
                 await self._add_step(self._thought)
-            self._thought_text += sanitize(data["text"])
-            self._thought.body.update(self._thought_text)
+            self._thought.text += sanitize(data["text"])
+            self._later()
         elif kind == "stream_reset":
-            partial, thought = self._markdown, self._thought
+            answer, thought = self._answer, self._thought
+            self._buffer.clear()
             await self._end_message()
-            if partial is not None:
-                await partial.remove()
-            if thought is not None:
-                await thought.group.discard(thought)
-            shown = self.main.query_one(ChatLog).flow.children
-            self._group = shown[-1] if shown and isinstance(shown[-1], StepGroup) else None
+            if answer is not None:
+                self._turn = [item for item in self._turn if item is not answer]
+                self._join_next = answer.joined
+                await answer.widget.remove()
+            if thought is not None and thought.owner is not None:
+                group = thought.owner
+                await group.discard(thought)
+                if not group.entries:
+                    self._turn = [item for item in self._turn if item is not group.steps]
+            last = self._turn[-1] if self._turn else None
+            self._group = last.widget if isinstance(last, Steps) else None
         elif kind == "assistant_message":
+            await self._recovered()
             await self._end_message()
         elif kind == "tool_start":
-            prefix = "↳ " if data.get("subagent") else ""
+            await self._recovered()
             if not data.get("subagent"):
-                block = ToolBlock(prefix + data["title"], data["name"])
-                self._tools[data["id"]] = block
-                await self._add_step(block)
+                step = ToolStep(data["title"], data["name"])
+                self._tools[data["id"]] = step
+                await self._add_step(step)
             self._activity = shorten(data["title"], 30)
         elif kind == "tool_end":
-            block = self._tools.pop(data["id"], None)
-            if block is None:
-                block = ToolBlock(data["title"], data["name"])
-                await self._add_step(block)
-            block.finish(data["ok"], data["title"], data["output"], data["diff"])
+            step = self._tools.pop(data["id"], None)
+            if step is None:
+                step = ToolStep(data["title"], data["name"])
+                await self._add_step(step)
+            step.finish(data["ok"], data["title"], data["output"], data["diff"])
         elif kind == "subagent_step":
             self._activity = shorten(f"{data['agent']}: {data['title']}", 30)
         elif kind == "retry":
             text = (f"Retry {data['attempt']}/{data['limit'] or '∞'} in {data['delay']:g}s: "
                     f"{data['text']}")
-            shown = self.main.query_one(ChatLog).flow.children
-            if self._retry_note is not None and shown and shown[-1] is self._retry_note:
+            if self._retry_note in self._hiccups:
                 self._retry_note.update(sanitize(text))  # one line, however long it keeps trying
             else:
-                self._retry_note = Note(text, "warn")
-                await self._mount(self._retry_note)
+                self._retry_note = await self._add_hiccup(text)
             self._activity = "Retrying"
         elif kind == "compaction":
             if data["state"] == "start":
                 self._activity = "Compacting context"
             else:
-                await self._mount(Note(f"Compacted {data['messages']} earlier messages to save context."))
+                await self._add_item(Remark(f"Compacted {data['messages']} earlier messages to save context."))
         elif kind == "plan":
-            self.refresh_plan()
-            items = data["plan"]
-            if data.get("fresh"):
-                await self._mount(Note("Plan\n" + "\n".join(plan_module.lines(items)), "plan"))
-            elif data.get("finished"):
-                await self._mount(Note("Plan finished\n" + "\n".join(plan_module.lines(items)), "plan"))
+            self.refresh_plan()  # the strip above the input is the one place the plan shows
         elif kind == "notice":
-            await self._mount(Note(data["text"], "warn"))
+            self._join_next = self._join_next or bool(data.get("joins"))
+            if data.get("transient"):
+                await self._add_hiccup(data["text"])
+            else:
+                await self._add_item(Remark(data["text"], "warn"))
         elif kind == "error":
             await self._end_message()
-            await self._mount(Note(data["text"], "error"))
+            await self._add_item(Remark(data["text"], "error"))
         elif kind == "log":
             log.error("agent error", exc_info=data["error"])
         elif kind == "usage":
+            await self._recovered()
             self._refresh_status()
         elif kind == "done":
             await self._end_message()
-            for block in self._tools.values():
-                block.finish(False, block.label, "Interrupted.", "")
+            await self._recovered()
+            for step in self._tools.values():
+                step.finish(False, step.label, "Interrupted.", "")
             self._tools = {}
-            text = changes_text(data["changes"], data["status"], data["steps"])
-            if text:
-                await self._mount(Note(text))
-            left = plan_module.open_items(self.plan_items())
-            if left and data["status"] in ("done", "max_steps") and self.mode != "goal":
-                finished, total = plan_module.counts(self.plan_items())
-                await self._mount(Note(f"Plan: {finished} of {total} finished, {len(left)} not done. "
-                                       "Say \"continue\" or tap Continue to carry on.", "warn"))
+            await self._fold(data)
             self.running = False
-            self.resumable = data["status"] in RESUMABLE and data.get("resumable", True)
+            plan_open = bool((data.get("turn") or {}).get("plan_open"))
+            self.resumable = (data["status"] in RESUMABLE or plan_open) and data.get("resumable", True)
             self._outcome = {"done": "✓ Finished", "error": "✗ Failed", "cancelled": "■ Stopped",
                              "max_steps": "■ Step limit"}[data["status"]]
             self.refresh_composer()

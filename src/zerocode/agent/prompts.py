@@ -66,6 +66,7 @@ MODE_TAGS = {
     "goal": "[Mode: GOAL. You can do everything without approval; keep going until the goal is done.]",
 }
 
+CUT_OFF = "Your reply was cut off. Continue exactly where you stopped."
 CONTINUE = ("Continue the task from where you stopped. Check what is already done before repeating "
             "anything.")
 

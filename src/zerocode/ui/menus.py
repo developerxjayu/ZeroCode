@@ -30,7 +30,7 @@ from ..tools import web
 from .editor import EditorScreen
 from .help import HelpScreen
 from .popups import Busy, Checklist, Field, Form, Item, LoginPopup, Menu, TextEdit
-from .text import reveal, sanitize, shorten
+from .text import clean_diff, reveal, sanitize, shorten
 
 BACK_HINT = "↑↓ move · enter select · esc back"
 
@@ -69,11 +69,15 @@ PREVIEW_LIMIT = 60_000
 
 
 def approval_popup(request: PermissionRequest) -> Menu:
-    parts = [Text(f"{label}: {shorten(reveal(detail), 300)}", style="bold")
+    preview = reveal(request.preview) if request.preview else ""
+    # A reason whose detail is the whole preview (a shell command) is not written out twice.
+    parts = [Text(label if preview and preview in (reveal(detail), f"$ {reveal(detail)}")
+                  else f"{label}: {shorten(reveal(detail), 300)}", style="bold")
              for label, detail in request.reasons]
+    if not preview:
+        parts.append(Text(shorten(reveal(request.title), 300)))  # which call this is about
     cut = False
-    if request.preview:
-        preview = reveal(request.preview)
+    if preview:
         cut = len(preview) > PREVIEW_LIMIT
         if cut:
             half = PREVIEW_LIMIT // 2
@@ -83,16 +87,16 @@ def approval_popup(request: PermissionRequest) -> Menu:
         if lines > 8:
             parts.append(Text(f"▼ long: scroll to read all of it (about {lines} lines)", style="bold yellow"))
         if preview.startswith("---"):
-            parts.append(Syntax(preview, "diff", theme="ansi_dark", word_wrap=True,
+            parts.append(Syntax(clean_diff(preview), "diff", theme="ansi_dark", word_wrap=True,
                                 background_color="default"))
         else:
             parts.append(Text(preview))
     items = [Item("once", "Allow once")]
     if request.can_remember:
         items.append(Item("session", "Allow for this session"))
-    items.append(Item("deny", "Deny"))
+    items.append(Item("deny", "Deny", section=" "))  # a gap, so a thumb does not slip from Allow
     risky = cut or not request.can_remember or any("Delet" in label for label, _ in request.reasons)
-    return Menu(f"Permission: {shorten(reveal(request.title), 40)}", items, selected="deny" if risky else "once",
+    return Menu("Permission needed", items, selected="deny" if risky else "once",
                 body=Group(*parts), search=False, guard=0.5, footer="esc denies")
 
 
@@ -170,7 +174,7 @@ async def attach_menu(app) -> None:
                 picked.unlink(missing_ok=True)
 
         item = await busy(app, "Choose a file in the Android picker, then come back here. "
-                               "Closed it without choosing? Press esc.", pick_and_save(), "Waiting for a file")
+                               "Closed it without choosing? Tap ✕.", pick_and_save(), "Waiting for a file")
         if item:
             app.add_attachment(item)
 

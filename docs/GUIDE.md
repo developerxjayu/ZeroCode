@@ -22,7 +22,7 @@ Everything ZeroCode does, in one place. To install it, see the [README](../READM
 | Ctrl+P, or Ctrl+Home | Menu |
 | Ctrl+O | Choose model |
 | Ctrl+T | Thinking level |
-| Ctrl+E | Show or hide the latest agent steps |
+| Ctrl+E | Show or hide the latest block of agent steps |
 | Ctrl+N | New chat |
 | Esc | Back. While the agent runs, press twice to stop it |
 | Ctrl+Q | Quit |
@@ -44,9 +44,16 @@ for a day; nothing of yours is sent). Without either, rules based on the model n
 
 ## Agent steps
 
-The work between two pieces of answer text is folded into one line, such as
-`+ 2 commands, 1 edit, 2 thoughts`. Tap it (or press Ctrl+E for the latest) to see
-everything. Failures are counted on the line even while it is closed.
+While the agent works, the steps between two pieces of answer text are one line, such as
+`+ 2 commands, 1 edit, 2 thoughts`. When it finishes, the steps and the text written along the way
+fold into **Worked for 2m 14s** above the final answer, with the list of changed files at the
+bottom. Tap it (or press Ctrl+E) to open it. Failures are counted on the line even while it is closed.
+
+Under each answer are the model, the tokens the whole task used (all of its requests, subagents
+included) and **⧉ Copy**; code blocks have their own Copy. Copying uses Termux:API when installed,
+otherwise the terminal's clipboard. Rate-limit and retry warnings disappear once the model replies
+again; other warnings and errors disappear when you send the next message. **↓ Latest** appears
+after you scroll up, and jumps back to the newest text.
 
 ## Web search and fetch
 
@@ -91,14 +98,13 @@ after the history, on every request.
 
 - A one-line strip above the text box shows `Plan 3/7 · current step`. Tap it for the full list
   (✓ done, ◉ working on, ○ waiting, – skipped). The list is read-only for you: to change or drop
-  it, tell the agent in the chat. A card appears in the chat when a plan starts and when it is
-  finished; later updates only change the strip.
+  it, tell the agent in the chat.
 - It is kept per chat: it comes back when you reopen the chat or tap its tab, and goes away with the
   chat or a hard reset. It is also available in Ask mode (it only changes ZeroCode's own notes,
   never your project) and needs no permission.
 - **Goal mode** does not end while items are open: the agent is reminded up to two times, then stops
   and says which items are not done. In Build mode a plan left unfinished is shown honestly
-  ("1 of 4 finished, 3 not done").
+  (`Plan 1/4` stays above the input and **▶ Continue** carries on).
 - Settings → General → **Approve the plan first** (OFF by default): when the agent makes a new plan
   (or one with new work in it), a question asks "Start / Change the plan"; your answer is passed to
   the agent, and closing the question counts as *not approved*. This is a pause the agent is told
@@ -161,7 +167,7 @@ repositories you need, and only then.
 
 - The button beside the input changes with the situation: **↑** sends what you typed (Enter works
   too); **▶ Continue** shows only when a run ended early (you stopped it, retries ran out or the
-  step limit was reached) and the box is empty, and becomes **↑** as soon as you type; while the
+  step limit was reached, or it finished with plan items open) and the box is empty, and becomes **↑** as soon as you type; while the
   agent works it is **↳ Follow up** (queues your message, sent when the run finishes; if you stop the
   run it returns to the text box, and tapping the *Queued* line takes it back) or **■ Stop** when
   the box is empty. Ctrl+R still continues.

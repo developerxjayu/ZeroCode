@@ -10,7 +10,7 @@ async def test_simple_question(harness):
     h = harness([reply("Hello there.")])
     assert await h.run("hi") == "done"
     assert "".join(e["text"] for e in h.of("text_delta")) == "Hello there."
-    assert [m.kind for m in h.store.messages(h.session.id)] == ["user", "assistant"]
+    assert [m.kind for m in h.store.messages(h.session.id)] == ["user", "assistant", "turn"]
     assert h.session.title == "hi" and h.session.meta["tokens_in"] == 100
 
 

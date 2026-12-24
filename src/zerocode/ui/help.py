@@ -110,8 +110,11 @@ class HelpScreen(Popup):
             "next one is used.")
         yield "Chat screen", Text(
             "Tap the mode, model or thinking level under the input to change it. "
-            "The agent's work is folded into lines such as “+ 1 command, 2 thoughts”; "
-            "tap one (or press ctrl+e) to see the details.")
+            "While the agent works, its steps are lines such as “+ 1 command, 2 thoughts”. When it "
+            "finishes, they fold into “Worked for …” above the answer, with the changed files at the "
+            "bottom; tap it (or press ctrl+e) to see them. Under each answer are the model, the tokens "
+            "the whole task used and ⧉ Copy; code blocks have their own Copy. ↓ Latest jumps back to "
+            "the newest text after you scroll up, and ✕ closes a popup.")
         yield "Thinking level", Text(
             "When you choose a model, its supported levels are fetched and offered. "
             "“Default” lets the model decide.")

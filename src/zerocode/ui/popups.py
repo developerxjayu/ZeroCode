@@ -18,6 +18,18 @@ from textual.widgets.option_list import Option
 
 from .text import sanitize
 
+NARROW = 56  # columns; a phone held upright is narrower
+
+
+def for_touch(text: str) -> str:
+    """A footer on a phone-width screen: without keyboard hints, and ✕ where it said esc."""
+    for old, new in (("↑↓ move · enter select · esc back", ""), ("↑↓ move · enter select · ", ""),
+                     ("ctrl+q quit", ""), ("tab switches Build / Ask", ""), ("· esc back", ""),
+                     ("enter or tap", "tap"), ("enter cycles", "tap cycles"), ("enter open", "tap to open"),
+                     ("esc denies", "✕ denies"), ("esc skips", "✕ skips"), ("esc up", "✕ goes up")):
+        text = text.replace(old, new)
+    return text.strip(" ·")
+
 
 @dataclass
 class Item:
@@ -62,7 +74,7 @@ class Popup(SafeDismiss, ModalScreen):
         self.dismiss(None)
 
     def header(self, title: str) -> Horizontal:
-        close = Static("esc", classes="popup-esc")
+        close = Static("✕", classes="popup-esc")
         return Horizontal(Static(sanitize(title), classes="popup-title", markup=False), close,
                           classes="popup-head")
 
@@ -87,7 +99,7 @@ class Popup(SafeDismiss, ModalScreen):
         self.call_after_refresh(self.refit)
 
     def on_click(self, event) -> None:
-        # Tapping "esc" or outside the box goes back, for touch users.
+        # Tapping ✕ or outside the box goes back, for touch users.
         widget = event.widget
         if widget is self or (widget is not None and widget.has_class("popup-esc")):
             event.stop()
@@ -138,6 +150,9 @@ class Menu(Popup):
 
     def on_mount(self) -> None:
         self._opened = time.monotonic()
+        if self.app.size.width < NARROW:
+            self.footer = for_touch(self.footer)
+        self._show_help(self.footer)
         self.fill(self.selected)
         self.query_one(Input if self.search else OptionList).focus()
         self.call_after_refresh(self.refit)
@@ -253,8 +268,13 @@ class Menu(Popup):
     @on(OptionList.OptionHighlighted)
     def _highlighted(self, event: OptionList.OptionHighlighted) -> None:
         item = next((i for i in self.items if i.key == event.option.id), None)
-        self.query_one(".popup-help", Static).update(item.help if item and item.help else self.footer)
+        self._show_help(item.help if item and item.help else self.footer)
         self.call_after_refresh(self.refit)
+
+    def _show_help(self, text: str) -> None:
+        line = self.query_one(".popup-help", Static)
+        line.update(text)
+        line.display = bool(text)
 
 
 class LoginPopup(Popup):

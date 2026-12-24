@@ -9,7 +9,7 @@ from zerocode.providers import ProviderClient
 from zerocode.ui.app import ZeroCodeApp
 from zerocode.ui.editor import CodeArea, EditorScreen
 from zerocode.ui.popups import Checklist, Form
-from zerocode.ui.widgets import Composer, Note, ToolBlock, UserMessage
+from zerocode.ui.widgets import Composer, Note, StepGroup, ToolBlock, UserMessage, WorkBlock
 
 
 def make_app(project, script=None, configured=True, models=None):
@@ -68,6 +68,15 @@ async def send(pilot, text):
 
 async def finished(pilot):
     await until(pilot, lambda: not pilot.app.running and pilot.app._events.empty(), "agent to finish")
+
+
+async def unfold(pilot):
+    """Open every "Worked for" block, then every steps line, so that their contents exist."""
+    for kind in (WorkBlock, StepGroup):
+        for block in pilot.app.main.query(kind):
+            if not block.opened:
+                block.set_open(True)
+        await pilot.pause()
 
 
 def notes(app):
@@ -148,6 +157,7 @@ async def test_mode_switch_and_tool_run_with_approval(project):
         await select(pilot, "once")
         await finished(pilot)
         assert (project / "out.txt").read_text() == "ran\n"
+        await unfold(pilot)
         blocks = app.main.query(ToolBlock)
         assert len(blocks) == 2 and str(blocks.first().title).startswith("✓")
         assert any("app.py" in n and "Changed 1 file" in n for n in notes(app))
@@ -168,7 +178,7 @@ async def test_escape_twice_interrupts(project):
     app.update_settings(permissions=dict(app.settings.permissions, shell="allow"))
     async with app.run_test() as pilot:
         await send(pilot, "wait")
-        await until(pilot, lambda: app.main.query(ToolBlock), "tool")
+        await until(pilot, lambda: app.main.query(StepGroup), "tool")
         await pilot.press("escape")
         assert app.running
         await pilot.press("escape")
@@ -433,6 +443,7 @@ async def test_hostile_output_is_drawn_as_plain_text(project):
     async with app.run_test() as pilot:
         await send(pilot, "[@click=app.quit]me[/]")
         await finished(pilot)
+        await unfold(pilot)
         assert app.is_running and app.main.query_one(ToolBlock)
         assert "\x1b" not in "".join(m.source for m in app.main.query(Markdown))
 
