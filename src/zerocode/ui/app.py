@@ -55,6 +55,8 @@ class Parts:
         self.attached = Chip("", id="attached", markup=False)
         self.plan = Chip("", id="plan", markup=False)
         self.queued = Chip("", id="queued", markup=False)
+        for row in (self.attached, self.plan, self.queued):
+            row.display = False  # shown once there is something to say; empty, they still take a line
         self.attach = Chip("+", id="attach", markup=False)
         self.composer = Composer(id="composer")
         self.action = Chip("", id="action", markup=False)

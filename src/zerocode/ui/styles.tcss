@@ -15,7 +15,7 @@ Screen.short #tabbar { display: none; }
 /* "↓ Latest" floats over the last line of the chat, so nothing moves when it appears. */
 #chat-area { height: 1fr; layers: base float; align: center bottom; }
 #latest {
-    layer: float; display: none; width: auto; height: 1; padding: 0 1;
+    layer: float; display: none; width: auto; height: 1; margin-bottom: 1; padding: 0 1;
     background: #7aa2f7; color: #0a0a0a; text-style: bold;
 }
 #log {
@@ -25,11 +25,11 @@ Screen.short #tabbar { display: none; }
 #setup { display: none; width: 100%; height: auto; text-align: center; color: #f5a97f; margin-bottom: 1; }
 #setup:hover { text-style: bold; }
 #composer-box {
-    height: auto; margin: 0 2; max-width: 90; padding: 0 1; border: round #7aa2f7;
+    height: auto; margin: 0 2; max-width: 90; padding: 1 1 0 1; border: round #7aa2f7;
 }
 #composer-box.ask { border: round #f5a97f; }
 #composer-box.goal { border: round #ed8796; }
-#input-row { height: auto; }
+#input-row { height: auto; margin-bottom: 1; }
 #composer {
     width: 1fr; height: auto; max-height: 6; min-height: 1; background: #0a0a0a; border: none;
     padding: 0;
@@ -46,8 +46,8 @@ Screen.short #tabbar { display: none; }
 #action.stop { background: #ed8796; }
 #action.follow { background: #f5a97f; }
 #attach:hover, #action:hover { text-style: bold reverse; }
-#queued { height: auto; color: #f5a97f; text-wrap: nowrap; text-overflow: ellipsis; }
-#attached { height: auto; color: #a6da95; }
+#queued { height: auto; margin-bottom: 1; color: #f5a97f; text-wrap: nowrap; text-overflow: ellipsis; }
+#attached { height: auto; margin-bottom: 1; color: #a6da95; }
 #composer:focus { border: none; }
 #chips { height: 1; }
 #chips Chip { width: auto; }
@@ -58,7 +58,7 @@ Screen.short #tabbar { display: none; }
 #chip-provider, #chip-thinking, .sep { color: #808080; }
 #chip-thinking.on { color: #f5a623; text-style: bold; }
 .sep { width: auto; }
-#statusbar { height: 1; padding: 0 1; }
+#statusbar { height: 1; margin-top: 1; padding: 0 1; }
 #status { width: 1fr; color: #808080; text-wrap: nowrap; text-overflow: ellipsis; }
 #usage { width: auto; color: #808080; margin-left: 1; }
 #menu-hint { width: auto; color: #aaaaaa; margin-left: 1; }
@@ -73,15 +73,19 @@ Screen.chat #composer-box { max-width: 100%; margin: 0 1; }
 Screen.short #logo { display: none; }
 Screen.narrow #composer-box { margin: 0; }
 Screen.narrow .wide-only, Screen.narrow #chip-provider { display: none; }
+/* Very little height (a phone held sideways): no spare lines around the input. */
+Screen.short #composer-box { padding: 0 1; }
+Screen.short #input-row, Screen.short #plan, Screen.short #queued, Screen.short #attached { margin-bottom: 0; }
+Screen.short #statusbar, Screen.short #latest { margin: 0; }
 
 /* ---- conversation --------------------------------------------------- */
 #flow { height: auto; }
 .user-message {
-    background: #2a2a2a; color: #ffffff; padding: 0 1; margin: 1 0 0 0; height: auto;
+    background: #2a2a2a; color: #ffffff; padding: 1 1; margin: 1 0 0 0; height: auto;
 }
 .assistant { margin: 1 0 0 0; padding: 0; background: transparent; }
 .assistant MarkdownFence { margin: 0 0 1 0; max-height: 30; }
-.assistant MarkdownFence > #code-content { padding: 0 2 1 2; }
+.assistant MarkdownFence > #code-content { padding: 1 2; }
 .fence-copy { width: 100%; height: 1; padding: 0 1; text-align: right; color: #808080; }
 .fence-copy:hover, .turn-copy:hover { color: #e0e0e0; text-style: bold; }
 .turn-footer { height: 1; }
@@ -95,6 +99,7 @@ Screen.narrow .wide-only, Screen.narrow #chip-provider { display: none; }
 .steps-header { height: auto; color: #808080; }
 .steps-header:hover, .steps-header:focus { color: #e0e0e0; background: #222222; }
 .steps-body { height: auto; padding: 0 0 0 2; }
+.steps-body > .tool, .steps-body > .thinking { margin-top: 1; }
 .thinking, .tool { background: transparent; border: none; padding: 0; margin: 0; }
 .thinking > CollapsibleTitle, .tool > CollapsibleTitle { color: #808080; padding: 0; }
 .tool > CollapsibleTitle:focus, .thinking > CollapsibleTitle:focus { background: #222222; }
@@ -105,7 +110,7 @@ Screen.narrow .wide-only, Screen.narrow #chip-provider { display: none; }
 .note { height: auto; color: #808080; margin: 1 0 0 0; }
 .note-error { color: #ed8796; }
 .note-warn { color: #eed49f; }
-#plan { height: auto; color: #7aa2f7; text-wrap: nowrap; text-overflow: ellipsis; }
+#plan { height: auto; margin-bottom: 1; color: #7aa2f7; text-wrap: nowrap; text-overflow: ellipsis; }
 #plan.finished { color: #a6da95; }
 
 /* ---- popups ---------------------------------------------------------- */
