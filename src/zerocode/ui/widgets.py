@@ -188,6 +188,7 @@ class Flow(Vertical):
     def __init__(self):
         super().__init__(id="flow")
         self.turn = None
+        self.natural = 0  # height of the text itself, without the room kept under a new request
 
     @property
     def turn_top(self) -> int:
@@ -197,6 +198,10 @@ class Flow(Vertical):
 
     def get_content_height(self, container, viewport, width) -> int:
         natural = super().get_content_height(container, viewport, width)
+        if natural != self.natural:
+            self.natural = natural
+            if isinstance(self.parent, ChatLog):
+                self.parent.post_message(ChatLog.Moved())  # it may now reach below the view
         view = self.parent.size.height if self.parent else 0
         return max(natural, self.turn_top + view)
 
@@ -226,8 +231,9 @@ class ChatLog(VerticalScroll):
 
     @property
     def behind(self) -> bool:
-        """The reader has scrolled away and there is more below."""
-        return not self.sliding and not self.following and self.max_scroll_y - self.scroll_y > 2
+        """The reader has scrolled away and there is text below (empty room does not count)."""
+        hidden = self.flow.natural - self.scroll_y - self.size.height
+        return not self.sliding and not self.following and hidden > 1
 
     def hold(self) -> bool:
         """Stop following, so that opened content stays in view; says whether it was following."""

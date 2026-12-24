@@ -182,9 +182,26 @@ async def test_latest_appears_after_scrolling_up_and_jumps_back(project):
         chat.scroll_to(y=0, animate=False)
         await pilot.pause()
         assert app.main.parts.latest.display
+        button, box = app.main.parts.latest.region, app.main.parts.box.region
+        assert button.bottom == box.y  # just above the text box
+        assert abs(button.x + button.width / 2 - app.size.width / 2) <= 1  # centred
         await pilot.click("#latest")
         await pilot.pause()
         assert chat.scroll_y == chat.max_scroll_y and not app.main.parts.latest.display
+
+
+async def test_latest_stays_hidden_when_only_empty_room_is_below(project):
+    app = make_app(project, [reply("hi"), reply("hello again")])
+    async with app.run_test(size=(66, 40)) as pilot:
+        for text in ("one", "two"):
+            await send(pilot, text)
+            await finished(pilot)
+            await pilot.pause(0.6)
+        chat = app.main.parts.chat
+        chat.release_anchor()
+        chat.scroll_to(y=0, animate=False)
+        await pilot.pause()
+        assert chat.max_scroll_y > 0 and not app.main.parts.latest.display
 
 
 async def test_copy_for_an_answer_and_for_a_code_block(project, monkeypatch):

@@ -80,7 +80,9 @@ class MainScreen(Screen):
         yield Static(id="top-space")
         yield Static(logo(), id="logo")
         yield parts.setup
-        yield parts.chat
+        with Vertical(id="chat-area"):
+            yield parts.chat
+            yield parts.latest
         with Vertical(id="home-wrap"):
             with parts.box:
                 yield parts.attached
@@ -101,7 +103,6 @@ class MainScreen(Screen):
         yield Static(id="bottom-space")
         with Horizontal(id="statusbar"):
             yield parts.status
-            yield parts.latest
             yield parts.usage
             yield parts.menu
 

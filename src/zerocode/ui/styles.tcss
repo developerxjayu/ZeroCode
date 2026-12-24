@@ -12,6 +12,12 @@ Screen.short #tabbar { display: none; }
 #top-space, #bottom-space { height: 1fr; }
 #bottom-space { height: 2fr; }
 #logo { width: 100%; height: auto; text-align: center; margin-bottom: 1; }
+/* "↓ Latest" floats over the last line of the chat, so nothing moves when it appears. */
+#chat-area { height: 1fr; layers: base float; align: center bottom; }
+#latest {
+    layer: float; display: none; width: auto; height: 1; padding: 0 1;
+    background: #7aa2f7; color: #0a0a0a; text-style: bold;
+}
 #log {
     height: 1fr; padding: 0 1; scrollbar-size-vertical: 1;
     scrollbar-color: #333333; scrollbar-background: #0a0a0a;
@@ -55,10 +61,9 @@ Screen.short #tabbar { display: none; }
 #statusbar { height: 1; padding: 0 1; }
 #status { width: 1fr; color: #808080; text-wrap: nowrap; text-overflow: ellipsis; }
 #usage { width: auto; color: #808080; margin-left: 1; }
-#latest { display: none; width: auto; margin-left: 1; padding: 0 1; background: #7aa2f7; color: #0a0a0a; text-style: bold; }
 #menu-hint { width: auto; color: #aaaaaa; margin-left: 1; }
 
-Screen.home #log { display: none; }
+Screen.home #chat-area, Screen.home #log { display: none; }
 Screen.home #setup.needed { display: block; }
 Screen.home #composer-box { align-horizontal: center; margin: 0 4; }
 Screen.home #home-wrap { align-horizontal: center; }
@@ -72,7 +77,7 @@ Screen.narrow .wide-only, Screen.narrow #chip-provider { display: none; }
 /* ---- conversation --------------------------------------------------- */
 #flow { height: auto; }
 .user-message {
-    background: #1f4788; color: #ffffff; padding: 0 1; margin: 1 0 0 0; height: auto;
+    background: #2a2a2a; color: #ffffff; padding: 0 1; margin: 1 0 0 0; height: auto;
 }
 .assistant { margin: 1 0 0 0; padding: 0; background: transparent; }
 .assistant MarkdownFence { margin: 0 0 1 0; max-height: 30; }
