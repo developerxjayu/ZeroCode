@@ -100,12 +100,16 @@ async def test_a_plain_answer_has_no_block_and_old_chats_show_no_tokens(project)
 
 async def test_retry_warnings_go_once_the_model_replies(project):
     app = make_app(project, [error(429, "slow down"), error(500, "not responding"), reply("Back again.")])
-    settings = app.store.load_settings()
-    settings.ai.retry_backoff = 0.2
-    app.store.save_settings(settings)
+    go = asyncio.Event()
+
+    async def wait(seconds):  # hold each retry, so that a slow machine cannot miss the warning
+        await go.wait()
+
+    app.agent.sleep = wait
     async with app.run_test(size=(60, 30)) as pilot:
         await send(pilot, "go")
         await until(pilot, lambda: any("Retry 1/" in n for n in notes(app)), "the warning")
+        go.set()
         await finished(pilot)
         assert not app.main.query(".note-warn") and not app.main.query(WorkBlock)
         assert answers(app) == ["Back again."]
