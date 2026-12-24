@@ -87,7 +87,11 @@ def approval_popup(request: PermissionRequest) -> Menu:
         if lines > 8:
             parts.append(Text(f"▼ long: scroll to read all of it (about {lines} lines)", style="bold yellow"))
         if preview.startswith("---"):
-            parts.append(Syntax(clean_diff(preview), "diff", theme="ansi_dark", word_wrap=True,
+            # Header lines are only left out of a file change, where the reasons name the file.
+            # Anywhere else (a search query shaped like a diff) every line is what will be sent.
+            of_files = request.title.split(" ", 1)[0] in ("write", "edit", "patch")
+            parts.append(Syntax(clean_diff(preview) if of_files else preview, "diff", theme="ansi_dark",
+                                word_wrap=True,
                                 background_color="default"))
         else:
             parts.append(Text(preview))

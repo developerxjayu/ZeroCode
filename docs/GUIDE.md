@@ -49,8 +49,8 @@ While the agent works, the steps between two pieces of answer text are one line,
 fold into **Worked for 2m 14s** above the final answer, with the list of changed files at the
 bottom. Tap it (or press Ctrl+E) to open it. Failures are counted on the line even while it is closed.
 
-Under each answer are the model, the tokens the whole task used (all of its requests, subagents
-included) and **⧉ Copy**; code blocks have their own Copy. Copying uses Termux:API when installed,
+Under each answer are the model, the tokens the whole task used (every step and subagent, not the
+occasional context summary) and **⧉ Copy**; code blocks have their own Copy. Copying uses Termux:API when installed,
 otherwise the terminal's clipboard. Rate-limit and retry warnings disappear once the model replies
 again; other warnings and errors disappear when you send the next message. **↓ Latest** appears
 after you scroll up, and jumps back to the newest text.

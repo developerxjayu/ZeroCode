@@ -336,6 +336,8 @@ class ZeroCodeApp(App):
 
     def refresh_latest(self) -> None:
         """Offer "↓ Latest" while the reader is above the newest text."""
+        if not self.screen_stack:  # closing down
+            return
         main = self.main
         behind = main.has_class("chat") and main.parts.chat.behind
         if main.parts.latest.is_attached and main.parts.latest.display != behind:

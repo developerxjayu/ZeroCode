@@ -5,7 +5,8 @@ import asyncio
 from fake import error, reply
 from test_ui import finished, make_app, notes, popup, select, send, unfold, until
 
-from zerocode.ui import popups
+from zerocode.agent import PermissionRequest
+from zerocode.ui import menus, popups
 from zerocode.ui.text import clean_diff
 from zerocode.ui.widgets import (AnswerText, CodeFence, CopyChip, Note, StepGroup, ToolBlock, TurnFooter,
                                  UserMessage, WorkBlock, duration)
@@ -278,3 +279,14 @@ async def test_a_closed_block_holds_no_widgets_however_long_the_work(project):
         await send(pilot, "go")
         await finished(pilot)
         assert len(app.main.query_one("#flow").query("*")) < 15
+
+
+def test_permission_never_hides_lines_that_are_not_a_file_change():
+    shaped = "--- secret-token\n+++ x\n@@ -1 +1 @@\n-a\n+b"
+
+    def shown(title, label):
+        popup = menus.approval_popup(PermissionRequest(title, [(label, "detail")], shaped))
+        return "".join(getattr(part, "code", str(part)) for part in popup.body.renderables)
+
+    assert "secret-token" in shown("web_search --- secret-token", "Search the web")
+    assert "secret-token" not in shown("patch x", "Edit files")
