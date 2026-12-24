@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -23,6 +25,8 @@ from ..unicode import clean, scrub
 from .. import plan as plan_module
 from . import context, prompts
 from .permissions import Approver, PermissionRequest, Permissions
+
+log = logging.getLogger("zerocode")
 
 MAX_CONTINUATIONS = 3
 MAX_GOAL_CONTINUATIONS = 20  # in a row, without doing anything: Goal mode must not loop on its own
@@ -60,6 +64,9 @@ class _Run:
     recent: list = field(default_factory=list)  # signatures of recent tool calls
     noticed: set = field(default_factory=set)
     plan_touched: bool = False  # the agent saved a checklist during this run
+    asked: bool = False  # the request is saved in the chat
+    started: float = field(default_factory=time.monotonic)
+    tokens_before: tuple = (0, 0)  # the chat's totals when this run began
 
     @property
     def ai(self) -> AIConfig:
@@ -89,11 +96,12 @@ class Agent:
     def _event(self, kind: str, **data) -> None:
         self.emit(Event(kind, data))
 
-    def _notice(self, run: _Run, text: str, once: bool = True) -> None:
+    def _notice(self, run: _Run, text: str, once: bool = True, transient: bool = False, **extra) -> None:
+        """``transient``: a hiccup being worked around, not worth keeping on screen once it has passed."""
         if once and text in run.noticed:
             return
         run.noticed.add(text)
-        self._event("notice", text=self.registry.secrets.redact(text))
+        self._event("notice", text=self.registry.secrets.redact(text), transient=transient, **extra)
 
     # -- configuration -----------------------------------------------------
     def context_budget(self, ai: AIConfig, model: ModelInfo) -> int:
@@ -165,6 +173,7 @@ class Agent:
             thinking=session.thinking or settings.thinking,
             level=session.level or settings.thinking_level,
         )
+        run.tokens_before = (session.meta.get("tokens_in", 0), session.meta.get("tokens_out", 0))
         run.ctx.delegate = lambda agent, task: self._subagent(run, agent, task)
         run.ctx.get_plan = lambda: self.plan_of(session)
         run.ctx.set_plan = lambda items: self._set_plan(run, items)
@@ -185,6 +194,7 @@ class Agent:
             if display:
                 data["display"] = display
             self.store.add_message(session.id, "user", data)
+            run.asked = True
             self._event("user_message", text=display or text, files=[f["name"] for f in files or []],
                         continued=display is not None)
             settings.last_model = [provider.id, model.id]
@@ -241,7 +251,24 @@ class Agent:
                                                                   "steps": run.step})
         except StorageError as error:
             self._event("error", text=str(error))
-        self._event("done", status=status, changes=changes, steps=run.step)
+        turn = self._turn_record(run, status)
+        if run.asked:
+            try:  # for the chat view only: it is never part of what the model is sent
+                self.store.add_message(run.session.id, "turn", turn)
+            except StorageError as error:
+                log.warning("could not save the turn summary: %s", error)
+        self._event("done", status=status, changes=changes, steps=run.step, turn=turn)
+
+    def _turn_record(self, run: _Run, status: str) -> dict:
+        meta = run.session.meta
+        before_in, before_out = run.tokens_before
+        return {"status": status, "seconds": round(time.monotonic() - run.started, 1), "model": run.model.id,
+                "tokens_in": meta.get("tokens_in", 0) - before_in,
+                "tokens_out": meta.get("tokens_out", 0) - before_out,
+                "estimated": bool(meta.get("estimated")),
+                # Finished with the checklist this run worked on still open: offer Continue.
+                "plan_open": bool(status == "done" and run.plan_touched and not run.unattended
+                                  and plan_module.open_items(self.plan_of(run.session)))}
 
     def _save_partial(self, run: _Run) -> None:
         if not run.partial or run.ai.interrupt_behavior == "discard":
@@ -294,10 +321,11 @@ class Agent:
                 if (run.unattended or run.ai.auto_continue) and continuations < allowed \
                         and empty < MAX_CONTINUATIONS:
                     continuations += 1
-                    self._notice(run, "Reply reached the output limit; continuing.", once=False)
+                    self._notice(run, "Reply reached the output limit; continuing.", once=False, transient=True,
+                                 joins=True)  # the next text carries on the same answer
                     self.store.add_message(run.session.id, "user", {
                         "role": "user", "hidden": True,
-                        "content": "Your reply was cut off. Continue exactly where you stopped."})
+                        "content": prompts.CUT_OFF})
                     continue
                 self._notice(run, "The model used its whole output limit without writing an answer. Raise "
                                   "the maximum output tokens or lower the thinking level." if empty else
@@ -383,14 +411,15 @@ class Agent:
                     # Otherwise the same file would break every later request.
                     run.images_refused = True
                     self._notice(run, "The provider rejected the attached file, so it was left out. "
-                                      f"({error.message[:200]})", once=False)
+                                      f"({error.message[:200]})", once=False)  # kept: the answer lacks the file
                     self._event("stream_reset")
                     run.partial = run.reasoning = ""
                     continue
                 if error.kind != "context_overflow" or overflowed or not run.ai.auto_compaction:
                     raise
                 overflowed = True
-                self._notice(run, "The context was too large; compacting and trying again.", once=False)
+                self._notice(run, "The context was too large; compacting and trying again.", once=False,
+                             transient=True)
                 self._event("stream_reset")
                 run.partial = run.reasoning = ""
                 history = context.shrink_old_outputs(await self._compact(run, budget // 2), keep=1)
@@ -422,7 +451,7 @@ class Agent:
         def on_rotate(old: str, new: str, error: ProviderError) -> None:
             reset_stream()
             self._notice(run, f"Key {mask(old)} could not be used ({error.kind.replace('_', ' ')}); "
-                              f"switched to key {mask(new)}.", once=False)
+                              f"switched to key {mask(new)}.", once=False, transient=True)
 
         async def attempt():
             async def send(key: str):
@@ -455,7 +484,7 @@ class Agent:
                 if not name:
                     raise
                 del payload[name]
-                self._notice(run, f"The provider rejected “{name}”; retrying without it.")
+                self._notice(run, f"The provider rejected “{name}”; retrying without it.", transient=True)
 
     def _record_usage(self, run: _Run, completion: Completion, estimate: int, budget: int) -> None:
         usage = completion.usage or {}

@@ -20,7 +20,7 @@ from zerocode.tools import web
 from zerocode.tools.base import ToolContext, ToolError
 from zerocode.tools.web import WebFetchTool, WebSearchTool, html_to_text, parse_duckduckgo
 from zerocode.ui.help import HelpScreen
-from zerocode.ui.widgets import Chip, StepGroup, Thought, ToolBlock, summary_text
+from zerocode.ui.widgets import Chip, StepGroup, Thought, ToolBlock, WorkBlock, summary_text
 
 CATALOG = {
     "google": {"models": {"gemini-x": {"reasoning": True, "limit": {"context": 1_000_000, "output": 65536},
@@ -255,6 +255,11 @@ async def test_steps_are_folded_and_open_on_tap(project):
     async with app.run_test(size=(80, 30)) as pilot:
         await send(pilot, "look")
         await finished(pilot)
+        work = app.main.query_one(WorkBlock)  # finished: the steps are folded away
+        assert str(work.header.render()).startswith("▸ Worked for") and "1 failed" in str(work.header.render())
+        assert not app.main.query(StepGroup) and not app.main.query(ToolBlock)
+        await pilot.click(work.header)
+        await pilot.pause()
         groups = list(app.main.query(StepGroup))
         assert len(groups) == 1
         group = groups[0]
@@ -264,19 +269,21 @@ async def test_steps_are_folded_and_open_on_tap(project):
         await pilot.click(group.header)
         await pilot.pause()
         assert group.body.display and str(group.header.render()).startswith("−")
-        assert all(not e.collapsed for e in group.entries)
-        assert [type(e) for e in group.entries] == [Thought, ToolBlock, ToolBlock, Thought]
+        assert all(not w.collapsed for w in group.body.children)
+        assert [type(w) for w in group.body.children] == [Thought, ToolBlock, ToolBlock, Thought]
         await pilot.press("ctrl+e")
         await pilot.pause()
-        assert not group.body.display
+        assert not work.body.display and not app.main.query(StepGroup)
 
         # The same grouping comes back when the chat is reopened.
         session = app.session
         app.new_chat()
         app.open_session(app.store.session(session.id))
         await pilot.pause()
+        app.main.query_one(WorkBlock).set_open(True)
+        await pilot.pause()
         again = app.main.query_one(StepGroup)
-        assert str(again.header.render()) == header
+        assert str(again.header.render()) == header.replace("−", "+")
 
 
 async def test_model_choice_shows_supported_levels(project):
@@ -342,6 +349,8 @@ async def test_retry_removes_the_abandoned_thought_and_text(project):
     async with app.run_test(size=(80, 30)) as pilot:
         await send(pilot, "go")
         await finished(pilot)
+        app.main.query_one(WorkBlock).set_open(True)
+        await pilot.pause()
         before = str(app.main.query_one(StepGroup).header.render())
         app.main.query_one("#flow").remove_children()
         app._group = None

@@ -777,7 +777,7 @@ async def test_login_popup_layout_small_copy_button_by_the_code_and_a_cancel_but
         texts = [str(w.render()) for w in screen.query(Static)] + [str(b.label) for b in screen.query(Button)]
         assert "esc cancels" not in " ".join(texts) and "Copy code" not in texts  # no extra text
         assert [str(b.label) for b in screen.query(".login-buttons Button")] == ["Open browser", "Cancel"]
-        assert any("esc" in str(w.render()) for w in screen.query(".popup-head *"))  # the top "esc" stays
+        assert any("✕" in str(w.render()) for w in screen.query(".popup-head *"))  # the top ✕ stays
         screen.query_one("#copy", Button).press()
         await until(pilot, lambda: "copy" in str(screen.query_one("#login-status", Static).render()).lower(), "copy")
         screen.query_one("#cancel", Button).press()  # the Cancel button closes it, like esc

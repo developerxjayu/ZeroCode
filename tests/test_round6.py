@@ -223,9 +223,9 @@ async def test_the_strip_the_card_and_the_popup(project):
         await finished(pilot)
         shown, text = strip(app)
         assert shown and "Plan 1/3" in text and "Fix the bug" not in text.split("·")[0]
-        notes = [str(n.render()) for n in app.main.query(".note-plan")]
-        assert len(notes) == 1 and notes[0].startswith("Plan\n◉ Read the code")  # only the first one is a card
-        assert any("1 of 3 finished" in str(n.render()) for n in app.main.query(".note-warn"))
+        # The strip is the one place the plan shows; Continue offers to carry on with what is left.
+        assert not app.main.query(".note-plan") and not app.main.query(".note-warn")
+        assert app.action_kind() == "continue"
         await pilot.click("#plan")
         await popup(pilot, "Plan · 1 of 3 finished")
         labels = [str(app.screen.query_one(OptionList).get_option_at_index(i).prompt) for i in range(3)]
@@ -255,8 +255,7 @@ async def test_a_finished_plan_shows_in_green_and_reopens_with_the_chat(project)
         await send(pilot, "go")
         await finished(pilot)
         assert "Plan 3/3" in strip(app)[1] and app.main.query_one("#plan").has_class("finished")
-        cards = [str(n.render()) for n in app.main.query(".note-plan")]
-        assert [c.split("\n")[0] for c in cards] == ["Plan", "Plan finished"]
+        assert app.action_kind() == "idle"  # nothing left to carry on with
         session = app.session
         app.new_chat(app.project)
         await pilot.pause()
@@ -378,7 +377,7 @@ async def test_a_reader_scrolled_far_up_is_not_moved_by_pruning(project):
 
 
 async def test_a_step_group_forgets_old_steps_but_still_counts_them():
-    from zerocode.ui.widgets import MAX_STEPS, StepGroup, ToolBlock
+    from zerocode.ui.widgets import MAX_STEPS, StepGroup, ToolStep
     from textual.app import App
 
     class Host(App):
@@ -387,11 +386,12 @@ async def test_a_step_group_forgets_old_steps_but_still_counts_them():
 
     async with Host().run_test() as pilot:
         group = pilot.app.query_one(StepGroup)
+        group.set_open(True)
         for number in range(MAX_STEPS + 30):
-            block = ToolBlock(f"read {number}", "read")
+            block = ToolStep(f"read {number}", "read")
             await group.add(block)
             block.finish(number != 0, f"read {number}", "x", "")
-        assert len(group.entries) == MAX_STEPS and group.dropped == 30 and group.dropped_failed == 1
+        assert len(group.entries) == MAX_STEPS and group.steps.dropped == 30 and group.steps.dropped_failed == 1
         line = str(group.header.render())
         assert "30 older not shown" in line and "1 failed" in line
         assert len(group.body.children) == MAX_STEPS

@@ -40,3 +40,42 @@ def count(number: int) -> str:
     if number >= 1_000_000:
         return f"{number / 1_000_000:.1f}M"
     return f"{number / 1000:.1f}k" if number >= 1000 else str(number)
+
+
+_HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
+def clean_diff(diff: str) -> str:
+    """A unified diff without its ``---``, ``+++`` and ``@@`` lines.
+
+    Hunk lengths are counted, so a changed line that merely looks like a header
+    (removing ``-- x`` gives ``--- x``) is never dropped. Hunks are separated by
+    a ``⋯`` line; file names are kept when the diff covers more than one file.
+    """
+    lines = diff.split("\n")
+    shown: list[str] = []
+    files: list[tuple[int, str]] = []
+    old = new = index = 0
+    while index < len(lines):
+        line = lines[index]
+        if old > 0 or new > 0:  # inside a hunk: every line is content
+            shown.append(line)
+            old -= not line.startswith(("+", "\\"))
+            new -= not line.startswith(("-", "\\"))
+        elif (line.startswith("--- ") and index + 2 < len(lines) and lines[index + 1].startswith("+++ ")
+              and _HUNK.match(lines[index + 2])):
+            removed, added = line[4:], lines[index + 1][4:]
+            name = removed if added == "/dev/null" else added
+            files.append((len(shown), name[2:] if name.startswith(("a/", "b/")) else name))
+            index += 1
+        elif match := _HUNK.match(line):
+            old, new = (int(n) if n is not None else 1 for n in match.groups())
+            if shown and not (files and files[-1][0] == len(shown)):
+                shown.append("⋯")
+        else:
+            shown.append(line)
+        index += 1
+    if len(files) > 1:
+        for position, name in reversed(files):
+            shown.insert(position, f"  {name}")
+    return "\n".join(shown)

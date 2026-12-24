@@ -5,7 +5,7 @@ import asyncio
 import pytest
 from fake import error, reply
 from textual.widgets import OptionList
-from test_ui import finished, make_app, popup, select, send, until
+from test_ui import (finished, make_app, popup, select, send, unfold, until)
 
 from zerocode.tools import web
 from zerocode.ui.widgets import StepHeader
@@ -126,6 +126,7 @@ async def test_question_tool_returns_a_chosen_option(project):
         await finished(pilot)
         tool = [m.data for m in app.store.messages(app.session.id) if m.kind == "tool"][0]
         assert tool["ok"] and tool["content"] == "The user answered: FastAPI"
+        await unfold(pilot)
         assert any("A: FastAPI" in str(n.render()) for n in app.main.query(".note"))
 
 

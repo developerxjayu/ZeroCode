@@ -85,6 +85,7 @@ class Message:
     seq: int
     kind: str  # user | assistant | tool | summary | notice
     data: dict
+    created: float = 0.0
 
 
 def new_id() -> str:
@@ -275,5 +276,6 @@ class Store:
         return Message(cursor.lastrowid, kind, data)
 
     def messages(self, session_id: str) -> list[Message]:
-        rows = self._execute("SELECT seq, kind, data FROM messages WHERE session_id=? ORDER BY seq", (session_id,))
-        return [Message(r["seq"], r["kind"], json.loads(r["data"])) for r in rows]
+        rows = self._execute("SELECT seq, kind, data, created FROM messages WHERE session_id=? ORDER BY seq",
+                             (session_id,))
+        return [Message(r["seq"], r["kind"], json.loads(r["data"]), r["created"]) for r in rows]
