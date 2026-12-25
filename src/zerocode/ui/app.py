@@ -55,6 +55,8 @@ class Parts:
         self.attached = Chip("", id="attached", markup=False)
         self.plan = Chip("", id="plan", markup=False)
         self.queued = Chip("", id="queued", markup=False)
+        for row in (self.attached, self.plan, self.queued):
+            row.display = False  # shown once there is something to say; empty, they still take a line
         self.attach = Chip("+", id="attach", markup=False)
         self.composer = Composer(id="composer")
         self.action = Chip("", id="action", markup=False)
@@ -134,8 +136,9 @@ class ZeroCodeApp(App):
         # Esc reaches here when something other than the input has focus (a steps
         # line you tapped, say). Popups and the input handle Esc before this.
         Binding("escape", "escape_key", "Stop", show=False),
-        # End twice quits, like ctrl+q. In the text box End still moves the cursor first.
-        Binding("end", "end_key", "Quit", show=False),
+        # End twice quits, like ctrl+q. It has priority because the chat, once touched, would take
+        # the key for its own scrolling; in the text box End still moves the cursor first.
+        Binding("end", "end_key", "Quit", show=False, priority=True),
     ]
 
     def __init__(self, workdir: Path | None = None, client: ProviderClient | None = None,
@@ -561,8 +564,10 @@ class ZeroCodeApp(App):
     # -- actions -------------------------------------------------------------
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         if action in ("menu", "menu_home", "model", "thinking", "new_chat", "steps", "continue", "attach",
-                      "escape_key", "end_key"):
+                      "escape_key"):
             return self.screen is self.screen_stack[0]
+        if action == "end_key":  # the text box handles End itself and then reports the press
+            return self.screen is self.screen_stack[0] and not isinstance(self.focused, Composer)
         if action == "stop_or_quit":
             return not isinstance(self.screen, EditorScreen)  # ctrl+c copies there
         return True
@@ -600,6 +605,11 @@ class ZeroCodeApp(App):
         self.on_composer_stop()
 
     async def action_end_key(self) -> None:
+        """End outside the text box: go to the newest text; twice quits."""
+        self.main.parts.chat.follow()
+        await self._count_end()
+
+    async def _count_end(self) -> None:
         """End pressed twice within a moment quits, the same as ctrl+q."""
         now = time.monotonic()
         if now < self._quit_armed:
@@ -610,7 +620,7 @@ class ZeroCodeApp(App):
             self.notify("Press End again to quit.", markup=False, timeout=END_WINDOW)
 
     async def on_composer_end_key(self) -> None:
-        await self.action_end_key()
+        await self._count_end()
 
     def action_new_chat(self) -> None:
         self.new_chat(self.project)

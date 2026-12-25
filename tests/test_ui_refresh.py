@@ -187,7 +187,7 @@ async def test_latest_appears_after_scrolling_up_and_jumps_back(project):
         await pilot.pause()
         assert app.main.parts.latest.display
         button, box = app.main.parts.latest.region, app.main.parts.box.region
-        assert button.bottom == box.y  # just above the text box
+        assert button.bottom == box.y - 1  # one empty line above the text box
         assert abs(button.x + button.width / 2 - app.size.width / 2) <= 1  # centred
         await pilot.click("#latest")
         await pilot.pause()
@@ -206,6 +206,22 @@ async def test_latest_stays_hidden_when_only_empty_room_is_below(project):
         chat.scroll_to(y=0, animate=False)
         await pilot.pause()
         assert chat.max_scroll_y > 0 and not app.main.parts.latest.display
+
+
+async def test_one_empty_line_around_the_input_and_the_sent_message(project):
+    app = make_app(project, [reply("hi")])
+    async with app.run_test(size=(66, 40)) as pilot:
+        parts = app.main.parts
+
+        def gaps():
+            box, row, chips = parts.box.region, parts.composer.parent.region, parts.mode.parent.region
+            return row.y - box.y - 1, chips.y - row.bottom, box.bottom - 1 - chips.bottom
+
+        assert gaps() == (1, 1, 0)  # nothing hidden takes up lines on the start screen either
+        await send(pilot, "one")
+        await finished(pilot)
+        assert gaps() == (1, 1, 0)
+        assert app.main.query_one(UserMessage).outer_size.height == 3
 
 
 async def test_copy_for_an_answer_and_for_a_code_block(project, monkeypatch):
