@@ -29,7 +29,8 @@ from ..tools import github as github_tool
 from ..tools import web
 from .editor import EditorScreen
 from .help import HelpScreen
-from .popups import Busy, Checklist, Field, Form, Item, LoginPopup, Menu, TextEdit
+from .popups import (Busy, Checklist, Field, Form, Item, LoginPopup, Menu, TextEdit, comes_back,
+                     own)
 from .text import clean_diff, reveal, sanitize, shorten
 
 BACK_HINT = "↑↓ move · enter select · esc back"
@@ -255,6 +256,7 @@ def current_model(app, pair):
     return (provider, model) if model else (None, None)
 
 
+@comes_back
 async def thinking_menu(app, pair=None, for_default: bool = False) -> None:
     pair = pair or app.selected_model()
     provider, model = current_model(app, pair)
@@ -280,8 +282,8 @@ async def thinking_menu(app, pair=None, for_default: bool = False) -> None:
         items.append(Item("fetch", "⟳ Fetch again", f"from {capability.source}"))
         selected = f"on:{pick_level(level, capability.levels)}" if mode == "on" else mode
         note = BACK_HINT if capability.supported else capability.note
-        choice = await app.ask(Menu(f"Thinking level · {shorten(model.id, 30)}", items,
-                                    selected=selected, search=False, footer=note))
+        choice = await app.ask(own(Menu(f"Thinking level · {shorten(model.id, 30)}", items,
+                                    selected=selected, search=False, footer=note)))
         if choice == "fetch":
             await configure_model(app, *pair)
             continue
@@ -295,16 +297,17 @@ async def thinking_menu(app, pair=None, for_default: bool = False) -> None:
 
 
 # -- main menu ----------------------------------------------------------------
+@comes_back
 async def main_menu(app) -> None:
     selected = "chat"
     while True:
-        choice = await app.ask(Menu("Menu", [
+        choice = await app.ask(own(Menu("Menu", [
             Item("chat", "Chat", "new · history", section="Go to"),
             Item("projects", "Projects", "files · sessions", section="Go to"),
             Item("github", "GitHub", "token · gh", section="Go to"),
             Item("settings", "Settings", "providers · AI", section="Go to"),
             Item("help", "Help", "keys · commands", section="Go to"),
-        ], selected=selected, footer=f"{BACK_HINT} · ctrl+q quit"))
+        ], selected=selected, footer=f"{BACK_HINT} · ctrl+q quit")))
         if choice is None:
             return
         selected = choice
@@ -343,11 +346,12 @@ async def session_actions(app, session_id: str) -> bool:
     return False
 
 
+@comes_back
 async def chat_menu(app) -> bool:
     selected = None
     while True:
         items = [Item("new", "+ New Chat")] + session_items(app, app.store.sessions(), True)
-        choice = await app.ask(Menu("Chat", items, selected=selected, footer=BACK_HINT))
+        choice = await app.ask(own(Menu("Chat", items, selected=selected, footer=BACK_HINT)))
         if choice is None:
             return False
         selected = choice
@@ -407,6 +411,7 @@ async def load_profile(app, token: str) -> None:
                                  github_tool.profile(token, app.registry.client.transport), "GitHub")
 
 
+@comes_back
 async def github_menu(app) -> bool:
     selected, tried = None, False
     while True:
@@ -422,9 +427,9 @@ async def github_menu(app) -> bool:
         if token:
             items.append(Item("refresh", "Refresh profile"))
         footer = f"GitHub CLI: {'found' if shutil.which('gh') else 'not installed (pkg install gh)'} · esc back"
-        choice = await app.ask(Menu(
+        choice = await app.ask(own(Menu(
             "GitHub", items, selected=selected, search=False, body=profile_text(app, token, app.github_info),
-            footer=footer, button=("Disconnect", "disconnect") if token else ("Connect", "connect")))
+            footer=footer, button=("Disconnect", "disconnect") if token else ("Connect", "connect"))))
         if choice is None:
             return False
         selected = choice
@@ -451,6 +456,7 @@ SHELL_TOKEN_HELP = (
     "repositories you need. OFF: only the GitHub tools use the token.")
 
 
+@comes_back
 async def github_permissions(app) -> None:
     selected = None
     while True:
@@ -460,9 +466,9 @@ async def github_permissions(app) -> None:
                  for name in ("github_read", "github_write", "github_delete")]
         items.append(Item("shell", "Shell commands may use the token", "ON" if shell else "OFF",
                           section="Git in the shell", help=SHELL_TOKEN_HELP))
-        choice = await app.ask(Menu(
+        choice = await app.ask(own(Menu(
             "GitHub permissions", items, selected=selected, search=False,
-            footer="enter cycles allow → ask → deny (delete: ask → deny). In Goal mode nothing asks."))
+            footer="enter cycles allow → ask → deny (delete: ask → deny). In Goal mode nothing asks.")))
         if choice is None:
             return
         selected = choice
@@ -582,13 +588,14 @@ async def new_project(app) -> None:
         app.notify(f"{verb} {created[0].path}", markup=False)
 
 
+@comes_back
 async def projects_menu(app) -> bool:
     selected = None
     while True:
         items = [Item("new", "+ New Project")]
         items += [Item(p.id, p.name, shorten(p.description, 24) or when(p.updated), section="Projects",
                        help=p.path) for p in app.store.projects()]
-        choice = await app.ask(Menu("Projects", items, selected=selected, footer=BACK_HINT))
+        choice = await app.ask(own(Menu("Projects", items, selected=selected, footer=BACK_HINT)))
         if choice is None:
             return False
         selected = choice
@@ -598,17 +605,18 @@ async def projects_menu(app) -> bool:
             return True
 
 
+@comes_back
 async def project_menu(app, project_id: str) -> bool:
     selected = None
     while True:
         project = app.store.project(project_id)
         if project is None:
             return False
-        choice = await app.ask(Menu(project.name, [
+        choice = await app.ask(own(Menu(project.name, [
             Item("sessions", "Sessions"), Item("files", "Files"),
             Item("custom", "Custom Instruction", "set" if project.instructions.strip() else "empty"),
             Item("delete", "Delete Project")],
-            selected=selected, body=project.description or None, footer=project.path, search=False))
+            selected=selected, body=project.description or None, footer=project.path, search=False)))
         if choice is None:
             return False
         selected = choice
@@ -636,12 +644,13 @@ async def custom_instruction(app, project) -> None:
                    markup=False)
 
 
+@comes_back
 async def sessions_menu(app, project) -> bool:
     selected = None
     while True:
         items = [Item("new", "+ New Session")] + session_items(app, app.store.sessions(project.id), False)
-        choice = await app.ask(Menu(f"{project.name} · Sessions", items, selected=selected,
-                                    footer=BACK_HINT))
+        choice = await app.ask(own(Menu(f"{project.name} · Sessions", items, selected=selected,
+                                    footer=BACK_HINT)))
         if choice is None:
             return False
         selected = choice
@@ -674,6 +683,7 @@ async def delete_project_menu(app, project) -> bool:
     return True
 
 
+@comes_back
 async def files_menu(app, root: Path, name: str) -> None:
     folder, selected = "", None
     while True:
@@ -689,8 +699,8 @@ async def files_menu(app, root: Path, name: str) -> None:
         items += [Item(entry, entry + ("/" if is_dir else "")) for entry, is_dir in entries]
         if not items:
             items = [Item("empty", "(empty folder)", disabled=True)]
-        choice = await app.ask(Menu(f"{name}/{folder}", items, selected=selected,
-                                    footer="enter open · esc up"))
+        choice = await app.ask(own(Menu(f"{name}/{folder}", items, selected=selected,
+                                    footer="enter open · esc up")))
         if choice is None or choice == "..":
             if not folder:
                 return
@@ -726,12 +736,13 @@ RESET_WARNING = (
     "as on a new install. Project folders and their files stay on the phone. This cannot be undone.")
 
 
+@comes_back
 async def settings_menu(app) -> bool:
     selected = None
     while True:
         settings = app.settings
         default = app.default_model()
-        choice = await app.ask(Menu("Settings", [
+        choice = await app.ask(own(Menu("Settings", [
             Item("providers", "API Providers"),
             Item("ai", "AI Config", "tokens · steps"),
             Item("model", "Default Model", shorten(default[1], 26) if default else "none"),
@@ -740,7 +751,7 @@ async def settings_menu(app) -> bool:
             Item("web", "Web Search", SEARCH_NAMES[settings.web_search]),
             Item("general", "General Settings"),
             Item("reset", "Hard reset", "erase everything", section=" "),
-        ], selected=selected, footer=BACK_HINT))
+        ], selected=selected, footer=BACK_HINT)))
         if choice is None:
             return False
         selected = choice
@@ -773,6 +784,7 @@ async def settings_menu(app) -> bool:
 SEARCH_NAMES = {"auto": "Auto", "tavily": "Tavily", "duckduckgo": "DuckDuckGo"}
 
 
+@comes_back
 async def web_menu(app) -> None:
     selected = None
     while True:
@@ -784,8 +796,8 @@ async def web_menu(app) -> None:
         if key:
             items.append(Item("forget", "Remove Tavily key"))
         how = "ddgs library" if web.library() else "built-in (ddgs library not installed)"
-        choice = await app.ask(Menu("Web Search", items, selected=selected, search=False,
-                                    footer=f"DuckDuckGo: {how}"))
+        choice = await app.ask(own(Menu("Web Search", items, selected=selected, search=False,
+                                    footer=f"DuckDuckGo: {how}")))
         if choice is None:
             return
         selected = choice
@@ -810,14 +822,15 @@ async def web_menu(app) -> None:
             app.secrets.delete("tavily")
 
 
+@comes_back
 async def permissions_menu(app) -> None:
     selected = None
     while True:
         policy = app.settings.permissions
         items = [Item(name, label, policy[name].upper())
                  for name, (label, _) in config.PERMISSIONS.items() if not name.startswith("github")]
-        choice = await app.ask(Menu("Permissions", items, selected=selected,
-                                    footer="enter cycles allow → ask → deny · GitHub: see its menu"))
+        choice = await app.ask(own(Menu("Permissions", items, selected=selected,
+                                    footer="enter cycles allow → ask → deny · GitHub: see its menu")))
         if choice is None:
             return
         selected = choice
@@ -826,6 +839,7 @@ async def permissions_menu(app) -> None:
         app.update_settings(permissions=policy)
 
 
+@comes_back
 async def plan_menu(app) -> None:
     """The full checklist. Only the agent changes it; the user reads it."""
     selected = None
@@ -836,20 +850,21 @@ async def plan_menu(app) -> None:
         done, total = plan_module.counts(items)
         rows = [Item(str(number), f"{plan_module.MARKS[item['status']]} {item['text']}")
                 for number, item in enumerate(items)]
-        choice = await app.ask(Menu(f"Plan · {done} of {total} finished", rows, selected=selected,
+        choice = await app.ask(own(Menu(f"Plan · {done} of {total} finished", rows, selected=selected,
                                     search=False,
                                     footer="✓ done  ◉ working on  ○ waiting  – skipped. "
-                                           "To change the plan, tell the agent."))
+                                           "To change the plan, tell the agent.")))
         if choice is None:
             return
         selected = choice
 
 
+@comes_back
 async def general_menu(app) -> None:
     selected = None
     while True:
         settings = app.settings
-        choice = await app.ask(Menu("General Settings", [
+        choice = await app.ask(own(Menu("General Settings", [
             Item("workspace", "Project workspace", settings.workspace),
             Item("mouse", "Touch / mouse support", "ON" if settings.mouse else "OFF",
                  help="Turn OFF if tapping should open the Android keyboard. Restart to apply."),
@@ -857,7 +872,7 @@ async def general_menu(app) -> None:
             Item("approve", "Approve the plan first", "ON" if settings.approve_plan else "OFF",
                  help="When the agent makes a new checklist, it waits for your go before starting. "
                       "Not used in Goal mode."),
-        ], selected=selected, footer=f"Data: {data_dir()}"))
+        ], selected=selected, footer=f"Data: {data_dir()}")))
         if choice is None:
             return
         selected = choice
@@ -920,6 +935,7 @@ async def edit_ai_field(app, name: str) -> None:
                        validate=lambda values: save_ai(app, name, values["value"])))
 
 
+@comes_back
 async def ai_menu(app) -> None:
     selected = None
     while True:
@@ -928,7 +944,7 @@ async def ai_menu(app) -> None:
                  for name, spec in config.AI_FIELDS.items()]
         items.append(Item("effective", "Show effective configuration", section=" "))
         items.append(Item("reset", "Reset to defaults", section=" "))
-        choice = await app.ask(Menu("AI Config", items, selected=selected, footer=BACK_HINT))
+        choice = await app.ask(own(Menu("AI Config", items, selected=selected, footer=BACK_HINT)))
         if choice is None:
             return
         selected = choice
@@ -951,13 +967,14 @@ def provider_status(provider: Provider) -> str:
     return f"{len(provider.enabled)} enabled"
 
 
+@comes_back
 async def providers_menu(app) -> None:
     selected = None
     while True:
         items = [Item(p.id, p.name, provider_status(p), section="Providers", help=p.base_url)
                  for p in app.registry.providers()]
         items.append(Item("add", "+ Add Provider", section=" "))
-        choice = await app.ask(Menu("API Providers", items, selected=selected, footer=BACK_HINT))
+        choice = await app.ask(own(Menu("API Providers", items, selected=selected, footer=BACK_HINT)))
         if choice is None:
             app.refresh_composer()
             return
@@ -1059,6 +1076,7 @@ async def add_model_id(app, provider_id: str) -> bool:
                               validate=validate, submit="Add")) is not None
 
 
+@comes_back
 async def models_menu(app, provider_id: str) -> None:
     selected = None
     while True:
@@ -1071,10 +1089,10 @@ async def models_menu(app, provider_id: str) -> None:
         ordered = sorted(provider.models, key=lambda m: m.id not in enabled)
         items += [Item(m.id, m.id, f"{m.context_length // 1000}k" if m.context_length else "",
                        section="Models (checked = enabled)", checked=m.id in enabled) for m in ordered]
-        choice = await app.ask(Checklist(
+        choice = await app.ask(own(Checklist(
             f"{provider.name} models", items,
             lambda model_id, on: app.registry.set_enabled(provider_id, model_id, on),
-            selected=selected, footer="enter or tap toggles · type to search"))
+            selected=selected, footer="enter or tap toggles · type to search")))
         if choice in (None, "done"):
             app.refresh_composer()
             return
@@ -1085,6 +1103,7 @@ async def models_menu(app, provider_id: str) -> None:
             await add_model_id(app, provider_id)
 
 
+@comes_back
 async def manage_provider(app, provider_id: str) -> None:
     selected = None
     while True:
@@ -1092,12 +1111,12 @@ async def manage_provider(app, provider_id: str) -> None:
         if provider is None or not provider.configured:
             return
         saved = len(app.secrets.keys(provider.id))
-        choice = await app.ask(Menu(provider.name, [
+        choice = await app.ask(own(Menu(provider.name, [
             Item("models", "Models", f"{len(provider.enabled)} enabled"),
             Item("keys", "API Keys", f"{saved} saved" if saved else "none"),
             Item("update", "Update API Key / Configuration", mask(app.secrets.get(provider.id))),
             Item("delete", "Delete"),
-        ], selected=selected, footer=provider.base_url, search=False))
+        ], selected=selected, footer=provider.base_url, search=False)))
         if choice is None:
             return
         selected = choice
@@ -1124,6 +1143,7 @@ def key_status(app, provider_id: str, key: str) -> str:
     return "in use" if key == app.secrets.get(provider_id) else "ready"
 
 
+@comes_back
 async def keys_menu(app, provider_id: str) -> None:
     """Several keys for one provider: when one hits a limit, the next is used."""
     selected = None
@@ -1135,8 +1155,8 @@ async def keys_menu(app, provider_id: str) -> None:
         items = [Item(str(number), f"Key {number + 1}  {mask(key)}", key_status(app, provider_id, key))
                  for number, key in enumerate(keys)]
         items.append(Item("add", "+ Add another key", section=" "))
-        choice = await app.ask(Menu(f"{provider.name} keys", items, selected=selected, search=False,
-                                    footer="When one key hits its limit, the next is used."))
+        choice = await app.ask(own(Menu(f"{provider.name} keys", items, selected=selected, search=False,
+                                    footer="When one key hits its limit, the next is used.")))
         if choice is None:
             app.refresh_composer()
             return

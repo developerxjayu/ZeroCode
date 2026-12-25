@@ -26,7 +26,7 @@ from ..secrets import Secrets
 from ..storage import Project, Session, StorageError, Store
 from . import menus
 from .editor import EditorScreen
-from .popups import NARROW
+from .popups import NARROW, with_back
 from .text import count, sanitize, shorten
 from .widgets import (AnswerItem, AnswerText, ChatLog, Chip, Composer, CopyChip, Note, Remark, StepGroup, Steps,
                       TabBar, ThoughtStep, ToolStep, TurnFooter, UserMessage, WorkBlock, files_text, logo, put,
@@ -1001,7 +1001,7 @@ class ZeroCodeApp(App):
                 if choice != menus.OWN_ANSWER:
                     answer = options[int(choice)]
                     break
-                typed = await self._show(menus.answer_form(question))
+                typed = await self._show(with_back(menus.answer_form(question)))  # ← to the options
                 if typed is not None and typed["answer"].strip():
                     answer = typed["answer"].strip()
                     break  # Esc or an empty box goes back to the options

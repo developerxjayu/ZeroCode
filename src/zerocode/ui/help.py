@@ -12,7 +12,7 @@ from textual.widgets import Static
 from .. import __version__
 from ..config import PERMISSIONS, Settings
 from ..paths import data_dir
-from .popups import Popup
+from .popups import Popup, hint_for
 
 KEYS = (
     ("enter", "send the message"),
@@ -114,7 +114,7 @@ class HelpScreen(Popup):
             "finishes, they fold into “Worked for …” above the answer, with the changed files at the "
             "bottom; tap it (or press ctrl+e) to see them. Under each answer are the model, the tokens "
             "the whole task used and ⧉ Copy; code blocks have their own Copy. ↓ Latest jumps back to "
-            "the newest text after you scroll up, and ✕ closes a popup.")
+            "the newest text after you scroll up. At the top of a popup, ← goes back and ✕ closes it.")
         yield "Thinking level", Text(
             "When you choose a model, its supported levels are fetched and offered. "
             "“Default” lets the model decide.")
@@ -135,7 +135,7 @@ class HelpScreen(Popup):
                     yield Static(Text(title, style="bold #7aa2f7"))
                     yield Static(body)
                     yield Static("")
-            yield Static("↑↓ scroll · esc back", classes="popup-help")
+            yield Static(hint_for("↑↓ scroll · esc back", self.close_mark), classes="popup-help")
 
     def on_mount(self) -> None:
         self.query_one(VerticalScroll).focus()

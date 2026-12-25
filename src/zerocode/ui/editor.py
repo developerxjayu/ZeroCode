@@ -13,7 +13,7 @@ from textual.screen import Screen
 from textual.widgets import Button, Static, TextArea
 
 from ..projects import ProjectError, read_text, write_text
-from .popups import Item, Menu, SafeDismiss
+from .popups import Item, Menu, SafeDismiss, with_back
 from .text import sanitize
 
 _TOKEN_NAMES = (
@@ -123,9 +123,9 @@ class EditorScreen(SafeDismiss, Screen):
 
     async def _save(self) -> bool:
         if self.path.exists() and self.path.stat().st_mtime_ns != self.stamp:
-            choice = await self.app.push_screen_wait(Menu(
+            choice = await self.app.push_screen_wait(with_back(Menu(
                 "File changed on disk", [Item("no", "Keep the file on disk"), Item("yes", "Overwrite it")],
-                search=False))
+                search=False)))
             if choice != "yes":
                 return False
         text = self.query_one(CodeArea).text
@@ -147,9 +147,9 @@ class EditorScreen(SafeDismiss, Screen):
         self.app.run_worker(self._confirm_close())
 
     async def _confirm_close(self) -> None:
-        choice = await self.app.push_screen_wait(Menu(
+        choice = await self.app.push_screen_wait(with_back(Menu(
             "Unsaved changes",
             [Item("keep", "Keep editing"), Item("save", "Save and close"), Item("discard", "Discard changes")],
-            search=False))
+            search=False)))
         if choice == "discard" or (choice == "save" and await self._save()):
             self.dismiss(None)

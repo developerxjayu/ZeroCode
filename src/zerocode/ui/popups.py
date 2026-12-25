@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from rich.table import Table
@@ -21,12 +23,50 @@ from .text import sanitize
 NARROW = 56  # columns; a phone held upright is narrower
 
 
-def for_touch(text: str) -> str:
-    """A footer on a phone-width screen: without keyboard hints, and ✕ where it said esc."""
+# How many menus are waiting, in the running flow, to show again once what they opened is closed.
+_WAITING: ContextVar[int] = ContextVar("menus_waiting", default=0)
+
+
+def comes_back(menu):
+    """For a menu that shows itself again: whatever it opens gets ← (back to it), not ✕.
+
+    Its own popup is wrapped in ``own()``, which counts only the menus behind it.
+    """
+    @functools.wraps(menu)
+    async def wrapper(*args, **kwargs):
+        token = _WAITING.set(_WAITING.get() + 1)
+        try:
+            return await menu(*args, **kwargs)
+        finally:
+            _WAITING.reset(token)
+
+    return wrapper
+
+
+def own(popup):
+    """The popup of the menu now running: it goes back only if a menu is waiting behind that one."""
+    popup.back = _WAITING.get() > 1
+    return popup
+
+
+def with_back(popup):
+    """For a popup opened over another popup or the editor, outside a menu flow."""
+    popup.back = True
+    return popup
+
+
+def hint_for(text: str, close: str) -> str:
+    """A footer says what esc does there: ``back``, or ``close`` when the popup shows ✕."""
+    return text.replace("esc back", "esc close") if close == "✕" else text
+
+
+def for_touch(text: str, close: str = "✕") -> str:
+    """A footer on a phone-width screen: without keyboard hints, and the button where it said esc."""
     for old, new in (("↑↓ move · enter select · esc back", ""), ("↑↓ move · enter select · ", ""),
                      ("ctrl+q quit", ""), ("tab switches Build / Ask", ""), ("· esc back", ""),
                      ("enter or tap", "tap"), ("enter cycles", "tap cycles"), ("enter open", "tap to open"),
-                     ("esc denies", "✕ denies"), ("esc skips", "✕ skips"), ("esc up", "✕ goes up")):
+                     ("esc denies", f"{close} denies"), ("esc skips", f"{close} skips"),
+                     ("esc up", f"{close} goes up")):
         text = text.replace(old, new)
     return text.strip(" ·")
 
@@ -70,11 +110,19 @@ class SafeDismiss:
 class Popup(SafeDismiss, ModalScreen):
     BINDINGS = [Binding("escape", "cancel", "Back", priority=True)]
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.back = _WAITING.get() > 0  # closing it shows a popup again rather than the chat
+
+    @property
+    def close_mark(self) -> str:
+        return "←" if self.back else "✕"
+
     def action_cancel(self) -> None:
         self.dismiss(None)
 
     def header(self, title: str) -> Horizontal:
-        close = Static("✕", classes="popup-esc")
+        close = Static(self.close_mark, classes="popup-esc")
         return Horizontal(Static(sanitize(title), classes="popup-title", markup=False), close,
                           classes="popup-head")
 
@@ -99,7 +147,7 @@ class Popup(SafeDismiss, ModalScreen):
         self.call_after_refresh(self.refit)
 
     def on_click(self, event) -> None:
-        # Tapping ✕ or outside the box goes back, for touch users.
+        # Tapping ← / ✕ or outside the box closes this popup, for touch users.
         widget = event.widget
         if widget is self or (widget is not None and widget.has_class("popup-esc")):
             event.stop()
@@ -150,8 +198,8 @@ class Menu(Popup):
 
     def on_mount(self) -> None:
         self._opened = time.monotonic()
-        if self.app.size.width < NARROW:
-            self.footer = for_touch(self.footer)
+        narrow = self.app.size.width < NARROW
+        self.footer = (for_touch if narrow else hint_for)(self.footer, self.close_mark)
         self._show_help(self.footer)
         self.fill(self.selected)
         self.query_one(Input if self.search else OptionList).focus()
@@ -494,9 +542,9 @@ class TextEdit(Popup):
         self.app.run_worker(self._confirm(), exit_on_error=False)
 
     async def _confirm(self) -> None:
-        choice = await self.app.push_screen_wait(Menu(
+        choice = await self.app.push_screen_wait(with_back(Menu(
             "Unsaved changes", [Item("keep", "Keep editing"), Item("save", "Save"),
-                                Item("discard", "Discard changes")], search=False))
+                                Item("discard", "Discard changes")], search=False)))
         if choice == "save":
             self.action_save()
         elif choice == "discard":
