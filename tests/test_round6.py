@@ -329,6 +329,34 @@ async def test_end_twice_quits_but_one_end_only_moves_the_cursor(project):
     assert app.return_code == 0 and not app.is_running
 
 
+@pytest.mark.parametrize("touched", ["the chat", "an earlier line"])
+async def test_end_twice_quits_after_touching_the_chat(project, touched):
+    """The chat binds End for its own scrolling, so this once did nothing after a tap on it."""
+    calls = reply("Looking.", calls=[("glob", {"pattern": "*"})])
+    app = make_app(project, [calls, reply("\n\n".join(f"line {n}" for n in range(60)))])
+    async with app.run_test(size=(60, 30)) as pilot:
+        await send(pilot, "go")
+        await finished(pilot)
+        await pilot.pause(0.5)
+        chat = app.main.parts.chat
+        chat.release_anchor()
+        chat.scroll_home(animate=False)
+        await pilot.pause()
+        if touched == "the chat":
+            await pilot.click(".user-message")
+        else:
+            await pilot.click(".work-header")
+        await pilot.pause(0.3)
+        assert app.focused is not app.main.parts.composer
+        await pilot.press("end")
+        await pilot.pause(0.3)
+        assert app.is_running
+        assert chat.scroll_y == chat.max_scroll_y  # one End went to the newest text
+        await pilot.press("end")
+        await pilot.pause(0.2)
+    assert app.return_code == 0  # it quit by itself, not because the test ended
+
+
 async def test_end_in_a_popup_does_not_count_towards_quitting(project):
     from zerocode.ui import menus
 
